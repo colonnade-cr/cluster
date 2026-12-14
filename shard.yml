@@ -1,0 +1,13 @@
+name: querious-cluster
+version: 0.1.0
+authors:
+  - Stephen Belanger
+description: |
+  Pure-Crystal SWIM gossip cluster membership, failure detection, versioned peer KV state,
+  pluggable seed discovery (static, env, Kubernetes DNS), and leaderless ownership election for Querious.
+crystal: '>= 1.22.0'
+license: MIT
+dependencies:
+  querious-columnar:
+    github: querious-cr/columnar
+    branch: main
