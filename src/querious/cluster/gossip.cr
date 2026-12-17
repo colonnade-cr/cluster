@@ -310,11 +310,31 @@ module Querious
       MAX_DATAGRAM_BYTES         = 65_535
       SAFE_DATAGRAM_BYTES        = 32_768
       MIN_DATAGRAM_BYTES         =    512
-      DEFAULT_FANOUT             =      2
+      DEFAULT_FANOUT             =      3
       INDIRECT_PROBE_FANOUT      =      2
       DEFAULT_DEAD_EVICT_TIMEOUT = 5.minutes
       DEFAULT_REPLAY_WINDOW      = 30.seconds
-      DISSEMINATION_RETRANSMITS  = 4
+      DISSEMINATION_RETRANSMITS  =  4
+      DEFAULT_MAX_DIGEST_ENTRIES = 32
+      DEFAULT_DNS_CACHE_TTL      = 30.seconds
+      MAX_SYN_EVENTS             =    8
+      MAX_PARTIAL_ABSENT_DELTAS  =    8
+      MAX_DNS_CACHE_ENTRIES      = 4096
+
+      private ENVELOPE_OVERHEAD_BYTES = SignedEnvelope.new(
+        timestamp_ms: 9_999_999_999_999_i64,
+        nonce: "00000000000000000000000000000000",
+        payload: "",
+        mac: "0000000000000000000000000000000000000000000000000000000000000000"
+      ).to_json.bytesize
+
+      private struct CachedIpAddress
+        getter address : Socket::IPAddress
+        getter expires_mono : Time::Span
+
+        def initialize(@address : Socket::IPAddress, @expires_mono : Time::Span)
+        end
+      end
 
       private struct PendingRelay
         getter orig_seq : UInt64
@@ -348,6 +368,8 @@ module Querious
       getter dead_evict_timeout : Time::Span
       getter replay_window : Time::Span
       getter max_datagram_bytes : Int32
+      getter max_digest_entries : Int32
+      getter dns_cache_ttl : Time::Span
 
       @socket : UDPSocket
       @socket_family : Socket::Family
@@ -364,10 +386,16 @@ module Querious
       @started : Atomic(Int32)
       @rejected_datagrams : Atomic(Int64)
       @datagrams_chunked : Atomic(Int64)
+      @state_version : Atomic(UInt64)
       @stop_channel : Channel(Nil)
       @done_channel : Channel(Nil)
       @rng : Random
       @tick_count : Int64
+      @digest_cursor : Int32
+      @absent_delta_cursor : Int32
+      @dns_cache_mutex : Mutex
+      @dns_cache : Hash(String, CachedIpAddress)
+      @dns_resolving : Set(String)
 
       def initialize(
         node_id : String,
@@ -384,6 +412,8 @@ module Querious
         @dead_evict_timeout : Time::Span = DEFAULT_DEAD_EVICT_TIMEOUT,
         @replay_window : Time::Span = DEFAULT_REPLAY_WINDOW,
         max_datagram_bytes : Int32 = SAFE_DATAGRAM_BYTES,
+        max_digest_entries : Int32 = DEFAULT_MAX_DIGEST_ENTRIES,
+        @dns_cache_ttl : Time::Span = DEFAULT_DNS_CACHE_TTL,
       )
         if cluster_secret && cluster_secret.empty?
           raise ClusterError.new("cluster_secret cannot be an empty string (pass nil to disable authentication)")
@@ -391,9 +421,16 @@ module Querious
         if max_datagram_bytes < MIN_DATAGRAM_BYTES || max_datagram_bytes > MAX_DATAGRAM_BYTES
           raise ClusterError.new("max_datagram_bytes must be between #{MIN_DATAGRAM_BYTES} and #{MAX_DATAGRAM_BYTES}")
         end
+        if max_digest_entries < 1
+          raise ClusterError.new("max_digest_entries must be at least 1")
+        end
+        if @dns_cache_ttl < Time::Span::ZERO
+          raise ClusterError.new("dns_cache_ttl cannot be negative")
+        end
 
         @cluster_secret = cluster_secret
         @max_datagram_bytes = max_datagram_bytes
+        @max_digest_entries = max_digest_entries
 
         if explicit_suspect = suspect_timeout
           @suspect_timeout = explicit_suspect
@@ -431,10 +468,16 @@ module Querious
         @started = Atomic(Int32).new(0)
         @rejected_datagrams = Atomic(Int64).new(0_i64)
         @datagrams_chunked = Atomic(Int64).new(0_i64)
+        @state_version = Atomic(UInt64).new(1_u64)
         @stop_channel = Channel(Nil).new(2)
         @done_channel = Channel(Nil).new(2)
         @rng = Random.new
         @tick_count = 0_i64
+        @digest_cursor = 0
+        @absent_delta_cursor = 0
+        @dns_cache_mutex = Mutex.new
+        @dns_cache = {} of String => CachedIpAddress
+        @dns_resolving = Set(String).new
 
         now = Cluster.monotonic_now
         self_state = NodeState.new(
@@ -472,6 +515,44 @@ module Querious
         @datagrams_chunked.get
       end
 
+      # Monotonically increasing topology/metadata state version counter.
+      # Incremented whenever membership, SWIM states, roles, draining, or KV values change
+      # (not on steady-state heartbeat ticks), enabling O(1) epoch-cached topology views.
+      def state_version : UInt64
+        @state_version.get
+      end
+
+      # Dynamically computes the SWIM epidemic dissemination retransmit budget for `node_count` nodes:
+      # `max(4, ceil(log2(max(2, node_count)) * 2))`.
+      def self.dissemination_retransmits(node_count : Int32) : Int32
+        Math.max(DISSEMINATION_RETRANSMITS, (Math.log2(Math.max(2, node_count)) * 2).ceil.to_i32)
+      end
+
+      # Returns the current dynamic dissemination retransmit count based on tracked cluster size.
+      def dissemination_retransmits : Int32
+        @mutex.synchronize { dissemination_retransmits_locked }
+      end
+
+      # Returns the number of entries currently cached in the non-blocking DNS resolver cache.
+      def dns_cache_size : Int32
+        @dns_cache_mutex.synchronize { @dns_cache.size }
+      end
+
+      # Returns the cached `Socket::IPAddress` for `target` if present, or `nil`.
+      def cached_address?(target : String) : Socket::IPAddress?
+        @dns_cache_mutex.synchronize { @dns_cache[target]?.try(&.address) }
+      end
+
+      # Builds a bounded `Syn` message snapshot using the current rotating partial digest
+      # and queued dissemination events (without decrementing retransmit counts).
+      def build_syn_message : Syn
+        @mutex.synchronize do
+          now = Cluster.monotonic_now
+          events = collect_dissemination_events_locked(decrement: false)
+          build_sized_syn(compute_digest_locked(now), events)
+        end
+      end
+
       def incarnation : UInt64
         @mutex.synchronize { @nodes[@node_id.id].incarnation }
       end
@@ -498,6 +579,7 @@ module Querious
         @mutex.synchronize do
           @seed_addrs = filtered
         end
+        filtered.each { |addr| resolve_target_nonblocking(addr) }
       end
 
       # Starts the UDP receiver fiber and periodic gossip tick fiber.
@@ -525,6 +607,7 @@ module Querious
           self_state.max_version += 1
           self_state.kv[key] = VersionedValue.new(value, self_state.max_version)
           self_state.last_seen_mono = Cluster.monotonic_now
+          @state_version.add(1_u64)
         end
       end
 
@@ -558,6 +641,26 @@ module Querious
           end
         end
         result
+      end
+
+      # Atomically captures live non-self peer states, local KV metadata, and the matching
+      # `state_version` in a single lock acquisition for epoch-cached topology views.
+      protected def live_topology_snapshot : {Array(NodeState), Hash(String, String), UInt64}
+        now = Cluster.monotonic_now
+        @mutex.synchronize do
+          peers = [] of NodeState
+          @nodes.each_value do |state|
+            next if state.node_id.id == @node_id.id
+            next unless node_live_locked?(state, now)
+            peers << state.clone
+          end
+          self_state = @nodes[@node_id.id]
+          self_kv = Hash(String, String).new(initial_capacity: self_state.kv.size)
+          self_state.kv.each do |k, v|
+            self_kv[k] = v.value
+          end
+          {peers, self_kv, @state_version.get}
+        end
       end
 
       # Returns node IDs of peers currently in `MemberState::Suspect`.
@@ -623,8 +726,11 @@ module Querious
         targets, leave_msg = @mutex.synchronize do
           now = Cluster.monotonic_now
           self_state = @nodes[@node_id.id]
-          self_state.state = MemberState::Left
-          self_state.state_changed_mono = now
+          if self_state.state != MemberState::Left
+            self_state.state = MemberState::Left
+            self_state.state_changed_mono = now
+            @state_version.add(1_u64)
+          end
           addrs = all_peer_and_seed_addrs_locked(now)
           {addrs, Leave.new(@cluster_id, @node_id, self_state.incarnation)}
         end
@@ -779,7 +885,7 @@ module Querious
             refuted = msg.events.empty? ? false : apply_delta_locked(msg.events, now)
             delta = compute_delta_locked(msg.digest, msg.sender.id, now)
             ensure_self_refutation_delta_locked(delta) if refuted
-            digest = compute_digest_locked(now)
+            digest = compute_digest_locked(now, priority_peer_id: msg.sender.id)
             chunked = build_chunked_syn_ack(digest, delta)
             chunked.each { |m| replies << {remote_addr, m} }
           when SynAck
@@ -916,6 +1022,7 @@ module Querious
           @nodes.delete(id)
           @dissemination_queue.delete(id)
         end
+        @state_version.add(1_u64) unless evicted.empty?
       end
 
       private def run_failure_detection_locked(
@@ -923,6 +1030,7 @@ module Querious
         direct_pings : Array({String, Ping}),
         indirect_reqs : Array({String, PingReq}),
       ) : Nil
+        state_changed = false
         @nodes.each_value do |state|
           next if state.node_id.id == @node_id.id
 
@@ -931,6 +1039,7 @@ module Querious
             if (now - state.last_seen_mono) >= @suspect_threshold
               state.state = MemberState::Suspect
               state.state_changed_mono = now
+              state_changed = true
               enqueue_state_event_locked(state)
 
               # Direct ping + indirect PingReq probes before declaring Dead.
@@ -951,12 +1060,14 @@ module Querious
             if (now - state.state_changed_mono) >= @suspect_timeout
               state.state = MemberState::Dead
               state.state_changed_mono = now
+              state_changed = true
               enqueue_state_event_locked(state)
             end
           else
             # Dead / Left handled by TTL eviction
           end
         end
+        @state_version.add(1_u64) if state_changed
       end
 
       private def select_indirect_probers_locked(exclude_node_id : String) : Array(String)
@@ -978,6 +1089,10 @@ module Querious
         @probe_seq
       end
 
+      private def dissemination_retransmits_locked : Int32
+        GossipNode.dissemination_retransmits(@nodes.size)
+      end
+
       private def enqueue_state_event_locked(state : NodeState) : Nil
         delta = NodeDelta.new(
           node_id: state.node_id,
@@ -987,21 +1102,31 @@ module Querious
           state: state.state,
           incarnation: state.incarnation
         )
-        @dissemination_queue[state.node_id.id] = DisseminationEntry.new(delta, DISSEMINATION_RETRANSMITS)
+        @dissemination_queue[state.node_id.id] = DisseminationEntry.new(delta, dissemination_retransmits_locked)
       end
 
       private def collect_dissemination_events_locked(decrement : Bool) : Array(NodeDelta)
         return [] of NodeDelta if @dissemination_queue.empty?
-        events = [] of NodeDelta
-        to_delete = [] of String
-        @dissemination_queue.each do |id, entry|
-          events << entry.delta
-          if decrement
-            entry.remaining -= 1
-            to_delete << id if entry.remaining <= 0
+
+        selected_ids = if @dissemination_queue.size <= MAX_SYN_EVENTS
+                         @dissemination_queue.keys
+                       else
+                         @dissemination_queue.to_a
+                           .sort_by { |(_id, entry)| -entry.remaining }
+                           .first(MAX_SYN_EVENTS)
+                           .map(&.[0])
+                       end
+
+        events = Array(NodeDelta).new(selected_ids.size)
+        selected_ids.each do |id|
+          if entry = @dissemination_queue[id]?
+            events << entry.delta
+            if decrement
+              entry.remaining -= 1
+              @dissemination_queue.delete(id) if entry.remaining <= 0
+            end
           end
         end
-        to_delete.each { |id| @dissemination_queue.delete(id) }
         events
       end
 
@@ -1090,6 +1215,7 @@ module Querious
             incarnation: 0_u64,
             state_changed_mono: now
           )
+          @state_version.add(1_u64)
         elsif sender.generation_id == existing.node_id.generation_id
           return if existing.state == MemberState::Left
           if existing.state == MemberState::Alive
@@ -1100,6 +1226,7 @@ module Querious
             existing.last_seen_mono = now
             existing.state_changed_mono = now
             @dissemination_queue.delete(sender.id)
+            @state_version.add(1_u64)
           end
         end
       end
@@ -1121,6 +1248,7 @@ module Querious
           if changed
             state.state_changed_mono = now
             @dissemination_queue.delete(target_id)
+            @state_version.add(1_u64)
           end
         end
       end
@@ -1139,25 +1267,70 @@ module Querious
           )
           @nodes[sender.id] = state
           enqueue_state_event_locked(state)
+          @state_version.add(1_u64)
         elsif sender.generation_id == existing.node_id.generation_id
           if existing.state != MemberState::Left || inc > existing.incarnation
+            was_left = existing.state == MemberState::Left
             existing.state = MemberState::Left
             existing.incarnation = inc if inc > existing.incarnation
             existing.state_changed_mono = now
             enqueue_state_event_locked(existing)
+            @state_version.add(1_u64) unless was_left
           end
         end
       end
 
-      private def compute_digest_locked(now : Time::Span) : Hash(String, Int64)
+      private def compute_digest_locked(now : Time::Span, priority_peer_id : String? = nil) : Hash(String, Int64)
         digest = {} of String => Int64
+        self_state = @nodes[@node_id.id]
+        if node_live_locked?(self_state, now)
+          digest[self_state.node_id.id] = self_state.max_version
+        end
+
+        eligible = [] of NodeState
         @nodes.each_value do |state|
+          next if state.node_id.id == @node_id.id
           next unless node_live_locked?(state, now)
           # Omit nodes at max_version == 0 (e.g., newly registered Syn sender before Ack)
           # so the remote peer always sends its full initial state in the delta.
-          next if state.max_version == 0_i64 && state.node_id.id != @node_id.id
-          digest[state.node_id.id] = state.max_version
+          next if state.max_version == 0_i64
+          eligible << state
         end
+
+        if eligible.size <= @max_digest_entries
+          eligible.each do |state|
+            digest[state.node_id.id] = state.max_version
+          end
+          return digest
+        end
+
+        budget = @max_digest_entries
+        if prio = priority_peer_id
+          if prio != @node_id.id
+            if prio_state = @nodes[prio]?
+              if prio_state.max_version != 0_i64 && node_live_locked?(prio_state, now)
+                digest[prio] = prio_state.max_version
+                budget -= 1
+              end
+            end
+          end
+        end
+
+        if budget > 0
+          total = eligible.size
+          start = @digest_cursor % total
+          added = 0
+          offset = 0
+          while added < budget && offset < total
+            candidate = eligible[(start + offset) % total]
+            offset += 1
+            next if digest.has_key?(candidate.node_id.id)
+            digest[candidate.node_id.id] = candidate.max_version
+            added += 1
+          end
+          @digest_cursor = (start + offset) % total
+        end
+
         digest
       end
 
@@ -1167,6 +1340,9 @@ module Querious
         now : Time::Span,
       ) : Array(NodeDelta)
         deltas = [] of NodeDelta
+        absent_candidates = [] of NodeState
+        partial_digest = remote_digest.size > @max_digest_entries
+
         @nodes.each_value do |state|
           if state.node_id.id == exclude_node_id
             # If we believe the remote sender is Suspect or Dead, tell it so it can refute!
@@ -1201,14 +1377,18 @@ module Querious
 
           remote_ver = remote_digest[state.node_id.id]?
           if remote_ver.nil?
-            deltas << NodeDelta.new(
-              node_id: state.node_id,
-              heartbeat: state.heartbeat,
-              max_version: state.max_version,
-              kv: state.kv.dup,
-              state: state.state,
-              incarnation: state.incarnation
-            )
+            if partial_digest
+              absent_candidates << state
+            else
+              deltas << NodeDelta.new(
+                node_id: state.node_id,
+                heartbeat: state.heartbeat,
+                max_version: state.max_version,
+                kv: state.kv.dup,
+                state: state.state,
+                incarnation: state.incarnation
+              )
+            end
           elsif state.max_version > remote_ver
             newer_kv = {} of String => VersionedValue
             state.kv.each do |k, v|
@@ -1224,6 +1404,38 @@ module Querious
             )
           end
         end
+
+        if partial_digest && !absent_candidates.empty?
+          cap = Math.min(MAX_PARTIAL_ABSENT_DELTAS, @max_digest_entries)
+          total = absent_candidates.size
+          if total <= cap
+            absent_candidates.each do |state|
+              deltas << NodeDelta.new(
+                node_id: state.node_id,
+                heartbeat: state.heartbeat,
+                max_version: state.max_version,
+                kv: state.kv.dup,
+                state: state.state,
+                incarnation: state.incarnation
+              )
+            end
+          else
+            start = @absent_delta_cursor % total
+            cap.times do |i|
+              state = absent_candidates[(start + i) % total]
+              deltas << NodeDelta.new(
+                node_id: state.node_id,
+                heartbeat: state.heartbeat,
+                max_version: state.max_version,
+                kv: state.kv.dup,
+                state: state.state,
+                incarnation: state.incarnation
+              )
+            end
+            @absent_delta_cursor = (start + cap) % total
+          end
+        end
+
         deltas
       end
 
@@ -1231,6 +1443,7 @@ module Querious
       # `Suspect` or `Dead` report about itself by incrementing its `incarnation`.
       private def apply_delta_locked(deltas : Array(NodeDelta), now : Time::Span) : Bool
         refuted = false
+        topology_changed = false
 
         deltas.each do |delta|
           if delta.node_id.id == @node_id.id
@@ -1246,6 +1459,7 @@ module Querious
                 self_state.state_changed_mono = now
                 enqueue_state_event_locked(self_state)
                 refuted = true
+                topology_changed = true
               end
             end
             next
@@ -1267,6 +1481,7 @@ module Querious
             )
             @nodes[delta.node_id.id] = new_state
             enqueue_state_event_locked(new_state) if delta.state != MemberState::Alive
+            topology_changed = true
             next
           elsif delta.node_id.generation_id > existing.node_id.generation_id
             new_state = NodeState.new(
@@ -1281,6 +1496,7 @@ module Querious
             )
             @nodes[delta.node_id.id] = new_state
             enqueue_state_event_locked(new_state) if delta.state != MemberState::Alive
+            topology_changed = true
             next
           end
 
@@ -1290,11 +1506,13 @@ module Querious
           supersedes = (delta.incarnation > existing.incarnation) ||
                        (delta.incarnation == existing.incarnation && delta.state.precedence > existing.state.precedence)
           if supersedes
+            prev_state = existing.state
             existing.state = delta.state
             existing.incarnation = delta.incarnation
             existing.state_changed_mono = now
             existing.last_seen_mono = now if delta.state == MemberState::Alive
             enqueue_state_event_locked(existing)
+            topology_changed = true if prev_state != delta.state
           end
 
           next if existing.state == MemberState::Left
@@ -1313,6 +1531,7 @@ module Querious
             if cur.nil? || vv.version > cur.version
               existing.kv[k] = vv
               advanced = true
+              topology_changed = true
               existing.max_version = vv.version if vv.version > existing.max_version
             end
           end
@@ -1322,6 +1541,7 @@ module Querious
           end
         end
 
+        @state_version.add(1_u64) if topology_changed
         refuted
       end
 
@@ -1343,57 +1563,91 @@ module Querious
         end
       end
 
-      # --- Datagram size guard & chunking helpers ---
+      # --- O(K) Datagram size guard & chunking helpers ---
+
+      private def json_escaped_bytesize(str : String) : Int32
+        extra = 0
+        str.to_slice.each do |b|
+          case b
+          when 0x22_u8, 0x5c_u8, 0x08_u8, 0x09_u8, 0x0a_u8, 0x0c_u8, 0x0d_u8
+            extra += 1
+          when 0x00_u8..0x1f_u8
+            extra += 5
+          end
+        end
+        str.bytesize + extra
+      end
+
+      private def fragment_wire_bytes(json_fragment : String) : Int32
+        @cluster_secret ? json_escaped_bytesize(json_fragment) : json_fragment.bytesize
+      end
 
       private def wire_size(msg : GossipMessage) : Int32
         json = msg.to_json
         if @cluster_secret
-          SignedEnvelope.new(
-            timestamp_ms: 9_999_999_999_999_i64,
-            nonce: "00000000000000000000000000000000",
-            payload: json,
-            mac: "0000000000000000000000000000000000000000000000000000000000000000"
-          ).to_json.bytesize
+          ENVELOPE_OVERHEAD_BYTES + json_escaped_bytesize(json)
         else
           json.bytesize
         end
       end
 
       private def build_sized_syn(digest : Hash(String, Int64), events : Array(NodeDelta)) : Syn
-        syn = Syn.new(@cluster_id, @node_id, digest, events)
-        return syn if events.empty? || wire_size(syn) <= @max_datagram_bytes
+        return Syn.new(@cluster_id, @node_id, digest, events) if events.empty?
 
-        trimmed = events.dup
-        while !trimmed.empty?
-          trimmed.pop
-          candidate = Syn.new(@cluster_id, @node_id, digest, trimmed)
-          if wire_size(candidate) <= @max_datagram_bytes
-            @datagrams_chunked.add(1_i64)
-            return candidate
+        base_size = wire_size(Syn.new(@cluster_id, @node_id, digest, [] of NodeDelta))
+        running_size = base_size
+        kept = Array(NodeDelta).new(events.size)
+
+        events.each do |ev|
+          ev_size = fragment_wire_bytes(ev.to_json)
+          added = ev_size + (kept.empty? ? 0 : 1)
+          if running_size + added <= @max_datagram_bytes
+            kept << ev
+            running_size += added
+          else
+            break
           end
         end
 
-        @datagrams_chunked.add(1_i64)
-        Syn.new(@cluster_id, @node_id, digest, [] of NodeDelta)
+        @datagrams_chunked.add(1_i64) if kept.size < events.size
+        Syn.new(@cluster_id, @node_id, digest, kept)
       end
 
       private def build_chunked_syn_ack(
         digest : Hash(String, Int64),
         deltas : Array(NodeDelta),
       ) : Array(GossipMessage)
-        full = SynAck.new(@cluster_id, @node_id, digest, deltas)
-        return [full.as(GossipMessage)] if deltas.empty? || wire_size(full) <= @max_datagram_bytes
+        if deltas.empty?
+          return [SynAck.new(@cluster_id, @node_id, digest, deltas).as(GossipMessage)]
+        end
+
+        syn_ack_base = wire_size(SynAck.new(@cluster_id, @node_id, digest, [] of NodeDelta))
+        delta_sizes = Array(Int32).new(deltas.size)
+        total_size = syn_ack_base
+        deltas.each_with_index do |delta, i|
+          sz = fragment_wire_bytes(delta.to_json)
+          delta_sizes << sz
+          total_size += sz + (i == 0 ? 0 : 1)
+        end
+
+        if total_size <= @max_datagram_bytes
+          return [SynAck.new(@cluster_id, @node_id, digest, deltas).as(GossipMessage)]
+        end
 
         @datagrams_chunked.add(1_i64)
-        pieces = split_oversized_deltas(deltas)
+        ack_base = wire_size(Ack.new(@cluster_id, @node_id, [] of NodeDelta))
+        pieces = split_oversized_deltas_with_sizes(deltas, delta_sizes, ack_base)
 
         messages = [] of GossipMessage
         first_chunk = [] of NodeDelta
+        running_size = syn_ack_base
         idx = 0
         while idx < pieces.size
-          trial = first_chunk + [pieces[idx]]
-          if wire_size(SynAck.new(@cluster_id, @node_id, digest, trial)) <= @max_datagram_bytes
-            first_chunk << pieces[idx]
+          piece, piece_size = pieces[idx]
+          added = piece_size + (first_chunk.empty? ? 0 : 1)
+          if running_size + added <= @max_datagram_bytes
+            first_chunk << piece
+            running_size += added
             idx += 1
           else
             break
@@ -1403,90 +1657,206 @@ module Querious
         messages << SynAck.new(@cluster_id, @node_id, digest, first_chunk).as(GossipMessage)
 
         if idx < pieces.size
-          pack_acks(pieces[idx..], messages)
+          pack_acks_with_sizes(pieces[idx..], ack_base, messages)
         end
         messages
       end
 
       private def build_chunked_acks(deltas : Array(NodeDelta)) : Array(GossipMessage)
-        full = Ack.new(@cluster_id, @node_id, deltas)
-        return [full.as(GossipMessage)] if deltas.empty? || wire_size(full) <= @max_datagram_bytes
+        if deltas.empty?
+          return [Ack.new(@cluster_id, @node_id, deltas).as(GossipMessage)]
+        end
+
+        ack_base = wire_size(Ack.new(@cluster_id, @node_id, [] of NodeDelta))
+        delta_sizes = Array(Int32).new(deltas.size)
+        total_size = ack_base
+        deltas.each_with_index do |delta, i|
+          sz = fragment_wire_bytes(delta.to_json)
+          delta_sizes << sz
+          total_size += sz + (i == 0 ? 0 : 1)
+        end
+
+        if total_size <= @max_datagram_bytes
+          return [Ack.new(@cluster_id, @node_id, deltas).as(GossipMessage)]
+        end
 
         @datagrams_chunked.add(1_i64)
-        pieces = split_oversized_deltas(deltas)
+        pieces = split_oversized_deltas_with_sizes(deltas, delta_sizes, ack_base)
         messages = [] of GossipMessage
-        pack_acks(pieces, messages)
+        pack_acks_with_sizes(pieces, ack_base, messages)
         messages
       end
 
-      private def pack_acks(pieces : Array(NodeDelta), out_messages : Array(GossipMessage)) : Nil
+      private def pack_acks_with_sizes(
+        pieces : Array({NodeDelta, Int32}),
+        ack_base : Int32,
+        out_messages : Array(GossipMessage),
+      ) : Nil
         current = [] of NodeDelta
-        pieces.each do |piece|
-          trial = current + [piece]
-          if wire_size(Ack.new(@cluster_id, @node_id, trial)) <= @max_datagram_bytes
+        running_size = ack_base
+
+        pieces.each do |(piece, piece_size)|
+          added = piece_size + (current.empty? ? 0 : 1)
+          if running_size + added <= @max_datagram_bytes
             current << piece
+            running_size += added
           else
             unless current.empty?
               out_messages << Ack.new(@cluster_id, @node_id, current).as(GossipMessage)
               current = [] of NodeDelta
+              running_size = ack_base
             end
-            if wire_size(Ack.new(@cluster_id, @node_id, [piece])) <= @max_datagram_bytes
+            if ack_base + piece_size <= @max_datagram_bytes
               current << piece
+              running_size = ack_base + piece_size
             end
           end
         end
+
         unless current.empty?
           out_messages << Ack.new(@cluster_id, @node_id, current).as(GossipMessage)
         end
       end
 
-      private def split_oversized_deltas(deltas : Array(NodeDelta)) : Array(NodeDelta)
-        result = [] of NodeDelta
-        deltas.each do |delta|
-          single = Ack.new(@cluster_id, @node_id, [delta])
-          if delta.kv.size <= 1 || wire_size(single) <= @max_datagram_bytes
-            result << delta
+      private def split_oversized_deltas_with_sizes(
+        deltas : Array(NodeDelta),
+        delta_sizes : Array(Int32),
+        ack_base : Int32,
+      ) : Array({NodeDelta, Int32})
+        result = Array({NodeDelta, Int32}).new(deltas.size)
+        deltas.each_with_index do |delta, d_idx|
+          delta_size = delta_sizes[d_idx]
+          if delta.kv.size <= 1 || ack_base + delta_size <= @max_datagram_bytes
+            result << {delta, delta_size}
             next
           end
+
+          # Compute empty delta skeleton size once so per-KV sizing is strictly O(M).
+          empty_delta = NodeDelta.new(
+            node_id: delta.node_id,
+            heartbeat: delta.heartbeat,
+            max_version: delta.max_version,
+            kv: {} of String => VersionedValue,
+            state: delta.state,
+            incarnation: delta.incarnation
+          )
+          empty_delta_size = fragment_wire_bytes(empty_delta.to_json)
 
           # Split a large KV map in ascending version order so intermediate chunks
           # carry accurate per-chunk max_version values and remain resilient to UDP loss.
           sorted_entries = delta.kv.to_a.sort_by { |(_k, v)| v.version }
-          chunks = [] of Hash(String, VersionedValue)
+          chunks = [] of {Hash(String, VersionedValue), Int32}
           chunk_kv = {} of String => VersionedValue
+          chunk_size = empty_delta_size
 
           sorted_entries.each do |(k, v)|
-            chunk_kv[k] = v
-            candidate = NodeDelta.new(
-              node_id: delta.node_id,
-              heartbeat: delta.heartbeat,
-              max_version: delta.max_version,
-              kv: chunk_kv,
-              state: delta.state,
-              incarnation: delta.incarnation
-            )
-            if wire_size(Ack.new(@cluster_id, @node_id, [candidate])) > @max_datagram_bytes && chunk_kv.size > 1
-              chunk_kv.delete(k)
-              chunks << chunk_kv
+            entry_size = fragment_wire_bytes("#{k.to_json}:#{v.to_json}")
+            added = entry_size + (chunk_kv.empty? ? 0 : 1)
+            if !chunk_kv.empty? && ack_base + chunk_size + added > @max_datagram_bytes
+              chunks << {chunk_kv, chunk_size}
               chunk_kv = {k => v}
+              chunk_size = empty_delta_size + entry_size
+            else
+              chunk_kv[k] = v
+              chunk_size += added
             end
           end
-          chunks << chunk_kv unless chunk_kv.empty?
+          chunks << {chunk_kv, chunk_size} unless chunk_kv.empty?
 
-          chunks.each_with_index do |kv_part, idx|
+          chunks.each_with_index do |(kv_part, part_size), idx|
             is_last = idx == chunks.size - 1
             chunk_max_ver = is_last ? delta.max_version : kv_part.values.max_of(&.version)
-            result << NodeDelta.new(
-              node_id: delta.node_id,
-              heartbeat: delta.heartbeat,
-              max_version: chunk_max_ver,
-              kv: kv_part,
-              state: delta.state,
-              incarnation: delta.incarnation
-            )
+            result << {
+              NodeDelta.new(
+                node_id: delta.node_id,
+                heartbeat: delta.heartbeat,
+                max_version: chunk_max_ver,
+                kv: kv_part,
+                state: delta.state,
+                incarnation: delta.incarnation
+              ),
+              part_size,
+            }
           end
         end
         result
+      end
+
+      # --- Non-blocking TTL-cached DNS resolution & UDP send helpers ---
+
+      private def resolve_target_nonblocking(target : String, pending_payload : String? = nil) : Socket::IPAddress?
+        now = Cluster.monotonic_now
+        cached, expired = @dns_cache_mutex.synchronize do
+          if entry = @dns_cache[target]?
+            {entry.address, now >= entry.expires_mono}
+          else
+            {nil, false}
+          end
+        end
+
+        if cached
+          spawn_dns_refresh(target, pending_payload: nil) if expired
+          return cached
+        end
+
+        # Fast path for numeric IPv4/IPv6 addresses (no blocking syscall).
+        begin
+          host, port = Cluster.parse_host_port(target)
+          if Socket::IPAddress.valid?(host)
+            ip_addr = Socket::IPAddress.new(host, port)
+            store_dns_cache(target, ip_addr, now)
+            return ip_addr
+          end
+        rescue ClusterError
+          return nil
+        end
+
+        # Hostname cache miss: resolve asynchronously outside `@mutex` so gossip ticks never stall.
+        spawn_dns_refresh(target, pending_payload: pending_payload)
+        nil
+      end
+
+      private def store_dns_cache(target : String, addr : Socket::IPAddress, now : Time::Span) : Nil
+        @dns_cache_mutex.synchronize do
+          if @dns_cache.size >= MAX_DNS_CACHE_ENTRIES
+            @dns_cache.reject! { |_k, v| now >= v.expires_mono }
+          end
+          if @dns_cache.size >= MAX_DNS_CACHE_ENTRIES
+            if first_key = @dns_cache.first_key?
+              @dns_cache.delete(first_key)
+            end
+          end
+          @dns_cache[target] = CachedIpAddress.new(addr, now + @dns_cache_ttl)
+        end
+      end
+
+      private def spawn_dns_refresh(target : String, pending_payload : String?) : Nil
+        should_spawn = @dns_cache_mutex.synchronize do
+          if @dns_resolving.includes?(target)
+            false
+          else
+            @dns_resolving << target
+            true
+          end
+        end
+        return unless should_spawn
+
+        spawn(name: "gossip-dns-resolve") do
+          begin
+            ip, port = Cluster.resolve_host_port(target)
+            ip_addr = Socket::IPAddress.new(ip, port)
+            store_dns_cache(target, ip_addr, Cluster.monotonic_now)
+            if payload = pending_payload
+              if running? && ip_addr.family == @socket_family
+                @socket.send(payload, to: ip_addr) rescue nil
+              end
+            end
+          rescue ClusterError | Socket::Error | IO::Error
+            # Ignore transient DNS failures; next tick will retry.
+          ensure
+            @dns_cache_mutex.synchronize { @dns_resolving.delete(target) }
+          end
+        end
       end
 
       private def send_message_to_targets(targets : Array(String), msg : GossipMessage) : Nil
@@ -1497,10 +1867,10 @@ module Querious
         targets.each do |target|
           break unless running?
           begin
-            ip, port = Cluster.resolve_host_port(target)
-            target_family = ip.includes?(':') ? Socket::Family::INET6 : Socket::Family::INET
-            next unless target_family == @socket_family
-            @socket.send(payload, to: Socket::IPAddress.new(ip, port))
+            ip_addr = resolve_target_nonblocking(target, pending_payload: payload)
+            next unless ip_addr
+            next unless ip_addr.family == @socket_family
+            @socket.send(payload, to: ip_addr)
           rescue ClusterError | Socket::Error | IO::Error
             # Ignore transient send errors for unreachable peers or during shutdown.
           end
@@ -1512,10 +1882,10 @@ module Querious
         payload = encode_wire(msg)
         return if payload.bytesize > MAX_DATAGRAM_BYTES
 
-        ip, port = Cluster.resolve_host_port(target)
-        target_family = ip.includes?(':') ? Socket::Family::INET6 : Socket::Family::INET
-        return unless target_family == @socket_family
-        @socket.send(payload, to: Socket::IPAddress.new(ip, port))
+        ip_addr = resolve_target_nonblocking(target, pending_payload: payload)
+        return unless ip_addr
+        return unless ip_addr.family == @socket_family
+        @socket.send(payload, to: ip_addr)
       rescue ClusterError | Socket::Error | IO::Error
         # Ignore transient send errors or shutdown races.
       end
