@@ -78,6 +78,19 @@ module Querious
     abstract class SeedSource
       abstract def resolve(self_advertise_addr : String? = nil) : Array(String)
 
+      # Performs a single non-blocking seed resolution pass without cold-start polling.
+      # Used by periodic background seed re-resolution to discover newly scaled pods.
+      def resolve_once(self_advertise_addr : String? = nil) : Array(String)
+        resolve(self_advertise_addr: self_advertise_addr)
+      end
+
+      # Returns true if this seed source may yield different addresses over time
+      # (e.g. Kubernetes headless DNS or dynamic env/custom sources) and should be
+      # periodically re-resolved in the background.
+      def dynamic? : Bool
+        true
+      end
+
       def self.static(addrs : Array(String)) : SeedSource
         Static.new(addrs)
       end
@@ -160,6 +173,10 @@ module Querious
         def resolve(self_advertise_addr : String? = nil) : Array(String)
           SeedSource.filter_seeds(@addrs, self_advertise_addr)
         end
+
+        def dynamic? : Bool
+          false
+        end
       end
 
       # Reads comma-separated seed addresses from an environment variable.
@@ -196,7 +213,7 @@ module Querious
           deadline = Time.instant + @timeout
 
           loop do
-            candidates = resolve_once(host, port)
+            candidates = lookup_once(host, port)
             filtered = SeedSource.filter_seeds(candidates, self_advertise_addr)
             return filtered unless filtered.empty?
 
@@ -210,7 +227,14 @@ module Querious
           [] of String
         end
 
-        private def resolve_once(host : String, port : Int32) : Array(String)
+        # Performs a single non-blocking DNS A/AAAA lookup without waiting for cold-start retries.
+        def resolve_once(self_advertise_addr : String? = nil) : Array(String)
+          host, port = Cluster.parse_host_port(@host_port)
+          candidates = lookup_once(host, port)
+          SeedSource.filter_seeds(candidates, self_advertise_addr)
+        end
+
+        private def lookup_once(host : String, port : Int32) : Array(String)
           if Socket::IPAddress.valid?(host)
             return [Cluster.format_host_port(host, port)]
           end
