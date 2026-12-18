@@ -2,9 +2,26 @@ require "json"
 require "socket"
 require "atomic"
 require "openssl/hmac"
+require "openssl/lib_crypto"
 require "crypto/subtle"
 require "random/secure"
 require "./seed_source"
+
+lib LibCrypto
+  struct ClusterSHA256Ctx
+    h : UInt32[8]
+    nl : UInt32
+    nh : UInt32
+    data : UInt32[16]
+    num : UInt32
+    md_len : UInt32
+  end
+
+  fun cluster_sha256_init = SHA256_Init(c : Void*) : Int32
+  fun cluster_sha256_update = SHA256_Update(c : Void*, data : Void*, len : LibC::SizeT) : Int32
+  fun cluster_sha256_final = SHA256_Final(md : UInt8*, c : Void*) : Int32
+  fun cluster_sha256 = SHA256(d : UInt8*, n : LibC::SizeT, md : UInt8*) : UInt8*
+end
 
 module Querious
   module Cluster
@@ -127,6 +144,46 @@ module Querious
 
       CURRENT_VERSION = 1
 
+      private HEX_LOWER = "0123456789abcdef".to_slice
+
+      # Immutable precomputed HMAC-SHA256 ipad/opad SHA-256 midstate for a given secret.
+      # Eliminates EVP/HMAC_CTX heap allocations and half the SHA-256 block compressions
+      # on every seal and verify_mac call.
+      private class HmacKeyState
+        getter secret : String
+        getter inner_ctx : LibCrypto::ClusterSHA256Ctx
+        getter outer_ctx : LibCrypto::ClusterSHA256Ctx
+
+        def initialize(@secret : String)
+          key_block = StaticArray(UInt8, 64).new(0_u8)
+          if @secret.bytesize > 64
+            LibCrypto.cluster_sha256(@secret.to_unsafe, @secret.bytesize, key_block.to_unsafe)
+          elsif @secret.bytesize > 0
+            key_block.to_unsafe.copy_from(@secret.to_unsafe, @secret.bytesize)
+          end
+
+          ipad = uninitialized UInt8[64]
+          opad = uninitialized UInt8[64]
+          64.times do |i|
+            b = key_block.to_unsafe[i]
+            ipad.to_unsafe[i] = b ^ 0x36_u8
+            opad.to_unsafe[i] = b ^ 0x5c_u8
+          end
+
+          inner = uninitialized LibCrypto::ClusterSHA256Ctx
+          LibCrypto.cluster_sha256_init(pointerof(inner))
+          LibCrypto.cluster_sha256_update(pointerof(inner), ipad.to_unsafe, 64)
+          @inner_ctx = inner
+
+          outer = uninitialized LibCrypto::ClusterSHA256Ctx
+          LibCrypto.cluster_sha256_init(pointerof(outer))
+          LibCrypto.cluster_sha256_update(pointerof(outer), opad.to_unsafe, 64)
+          @outer_ctx = outer
+        end
+      end
+
+      @@hmac_cache = Atomic(HmacKeyState?).new(nil)
+
       getter version : Int32 = CURRENT_VERSION
       getter timestamp_ms : Int64
       getter nonce : String
@@ -142,6 +199,104 @@ module Querious
       )
       end
 
+      private def self.hmac_state_for(secret : String) : HmacKeyState
+        if cached = @@hmac_cache.get(:acquire)
+          if cached.secret.same?(secret) || cached.secret == secret
+            return cached
+          end
+        end
+        state = HmacKeyState.new(secret)
+        @@hmac_cache.set(state, :release)
+        state
+      end
+
+      @[AlwaysInline]
+      protected def self.write_int64_ascii(buf : Pointer(UInt8), pos : Int32, value : Int64) : Int32
+        if value == 0_i64
+          buf[pos] = '0'.ord.to_u8
+          return pos + 1
+        end
+
+        u : UInt64
+        if value < 0_i64
+          buf[pos] = '-'.ord.to_u8
+          pos += 1
+          u = (0_u64 &- value.to_u64!)
+        else
+          u = value.to_u64!
+        end
+
+        tmp = uninitialized UInt8[20]
+        n = 0
+        while u > 0_u64
+          tmp.to_unsafe[n] = ('0'.ord.to_u8 + (u % 10_u64).to_u8)
+          u //= 10_u64
+          n += 1
+        end
+        while n > 0
+          n -= 1
+          buf[pos] = tmp.to_unsafe[n]
+          pos += 1
+        end
+        pos
+      end
+
+      protected def self.compute_mac_digest(
+        secret : String,
+        version : Int32,
+        timestamp_ms : Int64,
+        nonce : String,
+        payload : String,
+      ) : StaticArray(UInt8, 32)
+        state = hmac_state_for(secret)
+        inner_ctx = state.inner_ctx
+
+        # Stream "v#{version}\0#{timestamp_ms}\0" directly from a stack buffer
+        hdr = uninitialized UInt8[48]
+        hdr_ptr = hdr.to_unsafe
+        pos = 0
+        hdr_ptr[pos] = 'v'.ord.to_u8
+        pos += 1
+        pos = write_int64_ascii(hdr_ptr, pos, version.to_i64)
+        hdr_ptr[pos] = 0_u8
+        pos += 1
+        pos = write_int64_ascii(hdr_ptr, pos, timestamp_ms)
+        hdr_ptr[pos] = 0_u8
+        pos += 1
+
+        LibCrypto.cluster_sha256_update(pointerof(inner_ctx), hdr_ptr, pos)
+        if nonce.bytesize > 0
+          LibCrypto.cluster_sha256_update(pointerof(inner_ctx), nonce.to_unsafe, nonce.bytesize)
+        end
+        nul = 0_u8
+        LibCrypto.cluster_sha256_update(pointerof(inner_ctx), pointerof(nul), 1)
+        if payload.bytesize > 0
+          LibCrypto.cluster_sha256_update(pointerof(inner_ctx), payload.to_unsafe, payload.bytesize)
+        end
+
+        inner_hash = uninitialized UInt8[32]
+        LibCrypto.cluster_sha256_final(inner_hash.to_unsafe, pointerof(inner_ctx))
+
+        outer_ctx = state.outer_ctx
+        LibCrypto.cluster_sha256_update(pointerof(outer_ctx), inner_hash.to_unsafe, 32)
+        out_digest = uninitialized UInt8[32]
+        LibCrypto.cluster_sha256_final(out_digest.to_unsafe, pointerof(outer_ctx))
+        out_digest
+      end
+
+      @[AlwaysInline]
+      protected def self.encode_hex_64(digest : StaticArray(UInt8, 32), dest : Pointer(UInt8)) : Nil
+        hex_ptr = HEX_LOWER.to_unsafe
+        d_ptr = digest.to_unsafe
+        i = 0
+        while i < 32
+          b = d_ptr[i]
+          dest[i << 1] = hex_ptr[b >> 4]
+          dest[(i << 1) | 1] = hex_ptr[b & 0x0f_u8]
+          i += 1
+        end
+      end
+
       def self.compute_mac(
         secret : String,
         version : Int32,
@@ -149,8 +304,11 @@ module Querious
         nonce : String,
         payload : String,
       ) : String
-        canonical = "v#{version}\0#{timestamp_ms}\0#{nonce}\0#{payload}"
-        OpenSSL::HMAC.hexdigest(OpenSSL::Algorithm::SHA256, secret, canonical)
+        digest = compute_mac_digest(secret, version, timestamp_ms, nonce, payload)
+        String.new(64) do |buf|
+          encode_hex_64(digest, buf)
+          {64, 64}
+        end
       end
 
       def self.seal(
@@ -171,8 +329,503 @@ module Querious
 
       def verify_mac(secret : String) : Bool
         return false unless @version == CURRENT_VERSION
-        expected = SignedEnvelope.compute_mac(secret, @version, @timestamp_ms, @nonce, @payload)
-        Crypto::Subtle.constant_time_compare(expected, @mac)
+        return false unless @mac.bytesize == 64
+
+        digest = SignedEnvelope.compute_mac_digest(secret, @version, @timestamp_ms, @nonce, @payload)
+        expected_hex = uninitialized UInt8[64]
+        SignedEnvelope.encode_hex_64(digest, expected_hex.to_unsafe)
+
+        # Constant-time 64-byte comparison without heap allocation
+        diff = 0_u8
+        exp_ptr = expected_hex.to_unsafe
+        mac_ptr = @mac.to_unsafe
+        i = 0
+        while i < 64
+          diff |= exp_ptr[i] ^ mac_ptr[i]
+          i += 1
+        end
+        diff == 0_u8
+      end
+
+      # Fast direct JSON serialization matching `JSON::Serializable` output byte-for-byte.
+      # Uses a single-pass stack buffer for typical UDP envelopes (<= 2048B) to avoid
+      # two-pass scanning and String::Builder overhead.
+      def to_json : String
+        # Upper bound for stack fast path: 61 fixed + 11 ver + 20 ts + 6*(nonce+payload+mac)
+        # Most UDP datagrams are < 1400 bytes, so check conservative bound <= 4096 bytes.
+        max_possible = 96 + (@nonce.bytesize + @payload.bytesize + @mac.bytesize) * 6
+        if max_possible <= 4096
+          stack = uninitialized UInt8[4096]
+          buf = stack.to_unsafe
+          w = 0
+          w = SignedEnvelope.copy_literal(buf, w, %({"version":))
+          w = SignedEnvelope.write_int64_ascii(buf, w, @version.to_i64)
+          w = SignedEnvelope.copy_literal(buf, w, %(,"timestamp_ms":))
+          w = SignedEnvelope.write_int64_ascii(buf, w, @timestamp_ms)
+          w = SignedEnvelope.copy_literal(buf, w, %(,"nonce":"))
+          w, a1 = SignedEnvelope.write_json_escaped_single_pass(buf, w, @nonce)
+          w = SignedEnvelope.copy_literal(buf, w, %(","payload":"))
+          w, a2 = SignedEnvelope.write_json_escaped_single_pass(buf, w, @payload)
+          w = SignedEnvelope.copy_literal(buf, w, %(","mac":"))
+          w, a3 = SignedEnvelope.write_json_escaped_single_pass(buf, w, @mac)
+          buf[w] = '"'.ord.to_u8
+          buf[w + 1] = '}'.ord.to_u8
+          w += 2
+          all_ascii = a1 && a2 && a3
+          return String.new(w) do |out_buf|
+            out_buf.copy_from(buf, w)
+            {w, all_ascii ? w : 0}
+          end
+        end
+
+        ver_buf = uninitialized UInt8[16]
+        ver_len = SignedEnvelope.write_int64_ascii(ver_buf.to_unsafe, 0, @version.to_i64)
+        ts_buf = uninitialized UInt8[24]
+        ts_len = SignedEnvelope.write_int64_ascii(ts_buf.to_unsafe, 0, @timestamp_ms)
+
+        nonce_extra, nonce_ascii = SignedEnvelope.json_escape_extra(@nonce)
+        payload_extra, payload_ascii = SignedEnvelope.json_escape_extra(@payload)
+        mac_extra, mac_ascii = SignedEnvelope.json_escape_extra(@mac)
+
+        total_bytes = 61 + ver_len + ts_len +
+                      @nonce.bytesize + nonce_extra +
+                      @payload.bytesize + payload_extra +
+                      @mac.bytesize + mac_extra
+        all_ascii = nonce_ascii && payload_ascii && mac_ascii
+
+        String.new(total_bytes) do |buf|
+          w = 0
+          w = SignedEnvelope.copy_literal(buf, w, %({"version":))
+          (buf + w).copy_from(ver_buf.to_unsafe, ver_len)
+          w += ver_len
+          w = SignedEnvelope.copy_literal(buf, w, %(,"timestamp_ms":))
+          (buf + w).copy_from(ts_buf.to_unsafe, ts_len)
+          w += ts_len
+          w = SignedEnvelope.copy_literal(buf, w, %(,"nonce":"))
+          w = SignedEnvelope.write_json_escaped_buf(buf, w, @nonce, nonce_extra)
+          w = SignedEnvelope.copy_literal(buf, w, %(","payload":"))
+          w = SignedEnvelope.write_json_escaped_buf(buf, w, @payload, payload_extra)
+          w = SignedEnvelope.copy_literal(buf, w, %(","mac":"))
+          w = SignedEnvelope.write_json_escaped_buf(buf, w, @mac, mac_extra)
+          buf[w] = '"'.ord.to_u8
+          buf[w + 1] = '}'.ord.to_u8
+          w += 2
+          {w, all_ascii ? w : 0}
+        end
+      end
+
+      protected def self.write_json_escaped_single_pass(dest : Pointer(UInt8), pos : Int32, str : String) : {Int32, Bool}
+        ptr = str.to_unsafe
+        len = str.bytesize
+        hex_ptr = HEX_LOWER.to_unsafe
+        w = pos
+        all_ascii = true
+        i = 0
+        while i < len
+          b = ptr[i]
+          if b == '"'.ord.to_u8
+            dest[w] = '\\'.ord.to_u8
+            dest[w + 1] = '"'.ord.to_u8
+            w += 2
+          elsif b == '\\'.ord.to_u8
+            dest[w] = '\\'.ord.to_u8
+            dest[w + 1] = '\\'.ord.to_u8
+            w += 2
+          elsif b < 0x20_u8
+            case b
+            when '\b'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'b'.ord.to_u8
+              w += 2
+            when '\f'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'f'.ord.to_u8
+              w += 2
+            when '\n'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'n'.ord.to_u8
+              w += 2
+            when '\r'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'r'.ord.to_u8
+              w += 2
+            when '\t'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 't'.ord.to_u8
+              w += 2
+            else
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'u'.ord.to_u8
+              dest[w + 2] = '0'.ord.to_u8
+              dest[w + 3] = '0'.ord.to_u8
+              dest[w + 4] = hex_ptr[b >> 4]
+              dest[w + 5] = hex_ptr[b & 0x0f_u8]
+              w += 6
+            end
+          else
+            all_ascii = false if b >= 0x80_u8
+            dest[w] = b
+            w += 1
+          end
+          i += 1
+        end
+        {w, all_ascii}
+      end
+
+      # Fast byte-level JSON parser for standard `SignedEnvelope` wire frames,
+      # falling back to `JSON::PullParser` on unicode escapes or unexpected input.
+      def self.from_json(string_or_io : String | IO) : self
+        if string_or_io.is_a?(String)
+          if parsed = parse_json_fast(string_or_io)
+            return parsed
+          end
+        end
+        super(string_or_io)
+      end
+
+      @[AlwaysInline]
+      protected def self.copy_literal(dest : Pointer(UInt8), pos : Int32, lit : String) : Int32
+        len = lit.bytesize
+        (dest + pos).copy_from(lit.to_unsafe, len)
+        pos + len
+      end
+
+      @[AlwaysInline]
+      protected def self.json_escape_extra(str : String) : {Int32, Bool}
+        ptr = str.to_unsafe
+        len = str.bytesize
+        extra = 0
+        all_ascii = true
+        i = 0
+        while i < len
+          b = ptr[i]
+          if b == '"'.ord.to_u8 || b == '\\'.ord.to_u8
+            extra += 1
+          elsif b < 0x20_u8
+            if b == '\b'.ord.to_u8 || b == '\f'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8 || b == '\t'.ord.to_u8
+              extra += 1
+            else
+              extra += 5
+            end
+          elsif b >= 0x80_u8
+            all_ascii = false
+          end
+          i += 1
+        end
+        {extra, all_ascii}
+      end
+
+      protected def self.write_json_escaped_buf(dest : Pointer(UInt8), pos : Int32, str : String, extra : Int32) : Int32
+        ptr = str.to_unsafe
+        len = str.bytesize
+        if extra == 0
+          (dest + pos).copy_from(ptr, len) if len > 0
+          return pos + len
+        end
+
+        hex_ptr = HEX_LOWER.to_unsafe
+        w = pos
+        i = 0
+        while i < len
+          b = ptr[i]
+          if b == '"'.ord.to_u8
+            dest[w] = '\\'.ord.to_u8
+            dest[w + 1] = '"'.ord.to_u8
+            w += 2
+          elsif b == '\\'.ord.to_u8
+            dest[w] = '\\'.ord.to_u8
+            dest[w + 1] = '\\'.ord.to_u8
+            w += 2
+          elsif b < 0x20_u8
+            case b
+            when '\b'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'b'.ord.to_u8
+              w += 2
+            when '\f'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'f'.ord.to_u8
+              w += 2
+            when '\n'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'n'.ord.to_u8
+              w += 2
+            when '\r'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'r'.ord.to_u8
+              w += 2
+            when '\t'.ord.to_u8
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 't'.ord.to_u8
+              w += 2
+            else
+              dest[w] = '\\'.ord.to_u8
+              dest[w + 1] = 'u'.ord.to_u8
+              dest[w + 2] = '0'.ord.to_u8
+              dest[w + 3] = '0'.ord.to_u8
+              dest[w + 4] = hex_ptr[b >> 4]
+              dest[w + 5] = hex_ptr[b & 0x0f_u8]
+              w += 6
+            end
+          else
+            dest[w] = b
+            w += 1
+          end
+          i += 1
+        end
+        w
+      end
+
+      @[AlwaysInline]
+      private def self.skip_ws(ptr : Pointer(UInt8), pos : Int32, len : Int32) : Int32
+        while pos < len
+          b = ptr[pos]
+          break unless b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
+          pos += 1
+        end
+        pos
+      end
+
+      private def self.parse_json_string_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {String, Int32}?
+        return nil unless pos < len && ptr[pos] == '"'.ord.to_u8
+        pos += 1
+        start = pos
+        non_ascii = false
+
+        # Fast scan until closing quote or first backslash
+        while pos < len
+          b = ptr[pos]
+          if b == '"'.ord.to_u8
+            raw_len = pos - start
+            str = String.new(raw_len) do |out_buf|
+              out_buf.copy_from(ptr + start, raw_len) if raw_len > 0
+              {raw_len, non_ascii ? 0 : raw_len}
+            end
+            return {str, pos + 1}
+          elsif b == '\\'.ord.to_u8
+            # Single-pass unescape into stack buffer for strings <= 2048 bytes
+            if len - start <= 2048
+              stack = uninitialized UInt8[2048]
+              sbuf = stack.to_unsafe
+              prefix_len = pos - start
+              sbuf.copy_from(ptr + start, prefix_len) if prefix_len > 0
+              w = prefix_len
+              while pos < len
+                c = ptr[pos]
+                if c == '"'.ord.to_u8
+                  str = String.new(w) do |out_buf|
+                    out_buf.copy_from(sbuf, w) if w > 0
+                    {w, non_ascii ? 0 : w}
+                  end
+                  return {str, pos + 1}
+                elsif c == '\\'.ord.to_u8
+                  pos += 1
+                  return nil unless pos < len
+                  esc = ptr[pos]
+                  case esc
+                  when '"'.ord.to_u8  then sbuf[w] = '"'.ord.to_u8
+                  when '\\'.ord.to_u8 then sbuf[w] = '\\'.ord.to_u8
+                  when '/'.ord.to_u8  then sbuf[w] = '/'.ord.to_u8
+                  when 'b'.ord.to_u8  then sbuf[w] = '\b'.ord.to_u8
+                  when 'f'.ord.to_u8  then sbuf[w] = '\f'.ord.to_u8
+                  when 'n'.ord.to_u8  then sbuf[w] = '\n'.ord.to_u8
+                  when 'r'.ord.to_u8  then sbuf[w] = '\r'.ord.to_u8
+                  when 't'.ord.to_u8  then sbuf[w] = '\t'.ord.to_u8
+                  else
+                    return nil
+                  end
+                  w += 1
+                  pos += 1
+                elsif c < 0x20_u8
+                  return nil
+                else
+                  non_ascii = true if c >= 0x80_u8
+                  sbuf[w] = c
+                  w += 1
+                  pos += 1
+                end
+              end
+              return nil
+            end
+
+            # Large escaped string fallback (> 2048 bytes): count exact length then unescape
+            escape_count = 0
+            while pos < len
+              c = ptr[pos]
+              if c == '"'.ord.to_u8
+                out_len = (pos - start) - escape_count
+                str = String.new(out_len) do |out_buf|
+                  r = start
+                  w = 0
+                  end_pos = pos
+                  while r < end_pos
+                    ch = ptr[r]
+                    if ch == '\\'.ord.to_u8
+                      r += 1
+                      esc = ptr[r]
+                      case esc
+                      when '"'.ord.to_u8  then out_buf[w] = '"'.ord.to_u8
+                      when '\\'.ord.to_u8 then out_buf[w] = '\\'.ord.to_u8
+                      when '/'.ord.to_u8  then out_buf[w] = '/'.ord.to_u8
+                      when 'b'.ord.to_u8  then out_buf[w] = '\b'.ord.to_u8
+                      when 'f'.ord.to_u8  then out_buf[w] = '\f'.ord.to_u8
+                      when 'n'.ord.to_u8  then out_buf[w] = '\n'.ord.to_u8
+                      when 'r'.ord.to_u8  then out_buf[w] = '\r'.ord.to_u8
+                      when 't'.ord.to_u8  then out_buf[w] = '\t'.ord.to_u8
+                      else
+                        return nil
+                      end
+                      w += 1
+                      r += 1
+                    else
+                      out_buf[w] = ch
+                      w += 1
+                      r += 1
+                    end
+                  end
+                  {w, non_ascii ? 0 : w}
+                end
+                return {str, pos + 1}
+              elsif c == '\\'.ord.to_u8
+                escape_count += 1
+                pos += 1
+                return nil unless pos < len
+                esc = ptr[pos]
+                return nil if esc == 'u'.ord.to_u8
+                return nil unless esc == '"'.ord.to_u8 || esc == '\\'.ord.to_u8 || esc == '/'.ord.to_u8 ||
+                                  esc == 'b'.ord.to_u8 || esc == 'f'.ord.to_u8 || esc == 'n'.ord.to_u8 ||
+                                  esc == 'r'.ord.to_u8 || esc == 't'.ord.to_u8
+                pos += 1
+              elsif c < 0x20_u8
+                return nil
+              else
+                non_ascii = true if c >= 0x80_u8
+                pos += 1
+              end
+            end
+            return nil
+          elsif b < 0x20_u8
+            return nil
+          else
+            non_ascii = true if b >= 0x80_u8
+            pos += 1
+          end
+        end
+        nil
+      end
+
+      private def self.parse_json_int64_fast(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {Int64, Int32}?
+        return nil unless pos < len
+        neg = false
+        if ptr[pos] == '-'.ord.to_u8
+          neg = true
+          pos += 1
+          return nil unless pos < len
+        end
+        d = ptr[pos]
+        return nil unless d >= '0'.ord.to_u8 && d <= '9'.ord.to_u8
+        # Reject leading zeros (e.g. 01) per RFC 8259
+        if d == '0'.ord.to_u8 && pos + 1 < len && ptr[pos + 1] >= '0'.ord.to_u8 && ptr[pos + 1] <= '9'.ord.to_u8
+          return nil
+        end
+
+        val = 0_u64
+        digits = 0
+        while pos < len
+          c = ptr[pos]
+          break unless c >= '0'.ord.to_u8 && c <= '9'.ord.to_u8
+          return nil if digits >= 18 # fallback for near-Int64::MAX/MIN overflow checks
+          val = val * 10_u64 + (c - '0'.ord.to_u8).to_u64
+          pos += 1
+          digits += 1
+        end
+        # Fallback if fractional/exponent part follows
+        if pos < len && (ptr[pos] == '.'.ord.to_u8 || ptr[pos] == 'e'.ord.to_u8 || ptr[pos] == 'E'.ord.to_u8)
+          return nil
+        end
+        signed = neg ? -val.to_i64 : val.to_i64
+        {signed, pos}
+      end
+
+      private def self.key_eq?(ptr : Pointer(UInt8), start : Int32, len : Int32, expected : String) : Bool
+        return false unless len == expected.bytesize
+        Slice.new(ptr + start, len) == expected.to_slice
+      end
+
+      private def self.parse_json_fast(raw : String) : SignedEnvelope?
+        ptr = raw.to_unsafe
+        len = raw.bytesize
+        pos = skip_ws(ptr, 0, len)
+        return nil unless pos < len && ptr[pos] == '{'.ord.to_u8
+        pos = skip_ws(ptr, pos + 1, len)
+        return nil unless pos < len && ptr[pos] == '"'.ord.to_u8
+
+        version = CURRENT_VERSION
+        timestamp_ms = 0_i64
+        has_timestamp = false
+        nonce : String? = nil
+        payload : String? = nil
+        mac : String? = nil
+
+        loop do
+          return nil unless pos < len && ptr[pos] == '"'.ord.to_u8
+          key_start = pos + 1
+          pos = key_start
+          while pos < len && ptr[pos] != '"'.ord.to_u8
+            return nil if ptr[pos] == '\\'.ord.to_u8
+            pos += 1
+          end
+          return nil unless pos < len
+          key_len = pos - key_start
+          pos = skip_ws(ptr, pos + 1, len)
+          return nil unless pos < len && ptr[pos] == ':'.ord.to_u8
+          pos = skip_ws(ptr, pos + 1, len)
+
+          if key_eq?(ptr, key_start, key_len, "version")
+            parsed_int = parse_json_int64_fast(ptr, pos, len) || return nil
+            v64, pos = parsed_int
+            return nil if v64 < Int32::MIN || v64 > Int32::MAX
+            version = v64.to_i32
+          elsif key_eq?(ptr, key_start, key_len, "timestamp_ms")
+            parsed_int = parse_json_int64_fast(ptr, pos, len) || return nil
+            timestamp_ms, pos = parsed_int
+            has_timestamp = true
+          elsif key_eq?(ptr, key_start, key_len, "nonce")
+            parsed_str = parse_json_string_fast(ptr, pos, len) || return nil
+            nonce, pos = parsed_str
+          elsif key_eq?(ptr, key_start, key_len, "payload")
+            parsed_str = parse_json_string_fast(ptr, pos, len) || return nil
+            payload, pos = parsed_str
+          elsif key_eq?(ptr, key_start, key_len, "mac")
+            parsed_str = parse_json_string_fast(ptr, pos, len) || return nil
+            mac, pos = parsed_str
+          else
+            return nil
+          end
+
+          pos = skip_ws(ptr, pos, len)
+          return nil unless pos < len
+          if ptr[pos] == ','.ord.to_u8
+            pos = skip_ws(ptr, pos + 1, len)
+            next
+          elsif ptr[pos] == '}'.ord.to_u8
+            pos = skip_ws(ptr, pos + 1, len)
+            break
+          else
+            return nil
+          end
+        end
+
+        return nil unless pos == len
+        return nil unless has_timestamp && nonce && payload && mac
+
+        new(
+          timestamp_ms: timestamp_ms,
+          nonce: nonce,
+          payload: payload,
+          mac: mac,
+          version: version
+        )
       end
     end
 

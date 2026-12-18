@@ -1,4 +1,4 @@
-require "digest/sha256"
+require "atomic"
 
 module Querious
   module Cluster
@@ -6,11 +6,16 @@ module Querious
     # low-churn routing of `(tenant_id, signal, partition_key)` tuples to live
     # cluster nodes (ingesters, query workers, etc.).
     #
-    # Uses SHA-256 (first 64 bits big-endian) for uniform distribution across
-    # sequential pod names (e.g. `ingester-0`, `ingester-1`, ...).
-    # Thread-safe for concurrent reads and topology updates.
+    # Uses zero-allocation MurmurHash64A (64-bit full-avalanche mixing) for uniform
+    # distribution across sequential pod names (e.g. `ingester-0`, `ingester-1`, ...),
+    # with lock-free immutable ring snapshots and a 10-bit radix index for O(1)-like
+    # cache-friendly lookups. Thread-safe for concurrent reads and topology updates.
     class ConsistentHashRing
       DEFAULT_VNODES = 64
+
+      private RADIX_BITS  = 10
+      private RADIX_SIZE  = 1 << RADIX_BITS # 1024 buckets (4 KB in L1 cache)
+      private RADIX_SHIFT = 64 - RADIX_BITS
 
       struct RingEntry
         include Comparable(RingEntry)
@@ -28,24 +33,131 @@ module Querious
         end
       end
 
+      # Immutable read-only ring snapshot published atomically for lock-free lookups.
+      # Parallel arrays (`hashes` and `nodes`) maximize cache density during search,
+      # and `buckets` narrows binary search to ~ring_size/1024 entries.
+      private class RingSnapshot
+        getter hashes : Array(UInt64)
+        getter nodes : Array(String)
+        getter node_count : Int32
+        @buckets : StaticArray(Int32, 1025)
+
+        EMPTY = RingSnapshot.new([] of RingEntry, 0)
+
+        def initialize(ring : Array(RingEntry), @node_count : Int32)
+          len = ring.size
+          @hashes = Array(UInt64).new(len)
+          @nodes = Array(String).new(len)
+          ring.each do |entry|
+            @hashes << entry.hash
+            @nodes << entry.node_id
+          end
+
+          @buckets = StaticArray(Int32, 1025).new(len)
+          if len > 0
+            hashes_ptr = @hashes.to_unsafe
+            buckets_ptr = @buckets.to_unsafe
+            idx = 0
+            b = 0
+            while b < RADIX_SIZE
+              while idx < len && (hashes_ptr[idx] >> RADIX_SHIFT).to_i32 < b
+                idx += 1
+              end
+              buckets_ptr[b] = idx
+              b += 1
+            end
+            buckets_ptr[RADIX_SIZE] = len
+          else
+            @buckets.to_slice.fill(0)
+          end
+        end
+
+        @[AlwaysInline]
+        def empty? : Bool
+          @hashes.empty?
+        end
+
+        @[AlwaysInline]
+        def find_index(key_hash : UInt64) : Int32
+          len = @hashes.size
+          return -1 if len == 0
+          b = (key_hash >> RADIX_SHIFT).to_i32
+          buckets_ptr = @buckets.to_unsafe
+          lo = buckets_ptr[b]
+          hi = buckets_ptr[b + 1]
+          ptr = @hashes.to_unsafe
+          while lo < hi
+            mid = (lo + hi) >> 1
+            if ptr[mid] < key_hash
+              lo = mid + 1
+            else
+              hi = mid
+            end
+          end
+          lo == len ? 0 : lo
+        end
+      end
+
       getter vnodes : Int32
 
       @mutex : Mutex
       @nodes : Set(String)
       @ring : Array(RingEntry)
+      @snapshot : Atomic(RingSnapshot)
 
       def initialize(nodes : Enumerable(String) = [] of String, @vnodes : Int32 = DEFAULT_VNODES)
         raise ArgumentError.new("vnodes must be positive, got #{@vnodes}") if @vnodes <= 0
         @mutex = Mutex.new
         @nodes = Set(String).new
         @ring = [] of RingEntry
+        @snapshot = Atomic(RingSnapshot).new(RingSnapshot::EMPTY)
         add_nodes(nodes)
       end
 
-      # Computes a deterministic 64-bit ring position using SHA-256.
+      # Computes a deterministic 64-bit ring position using zero-allocation MurmurHash64A.
       def self.hash_key(key : String) : UInt64
-        digest = Digest::SHA256.digest(key)
-        IO::ByteFormat::BigEndian.decode(UInt64, digest[0, 8])
+        len = key.bytesize
+        ptr = key.to_unsafe
+        m = 0xc6a4a7935bd1e995_u64
+        h = 0x84222325cbf29ce4_u64 ^ (len.to_u64 &* m)
+
+        nblocks = len >> 3
+        i = 0
+        while i < nblocks
+          off = i << 3
+          k = ptr[off].to_u64 |
+              (ptr[off + 1].to_u64 << 8) |
+              (ptr[off + 2].to_u64 << 16) |
+              (ptr[off + 3].to_u64 << 24) |
+              (ptr[off + 4].to_u64 << 32) |
+              (ptr[off + 5].to_u64 << 40) |
+              (ptr[off + 6].to_u64 << 48) |
+              (ptr[off + 7].to_u64 << 56)
+          k &*= m
+          k ^= k >> 47
+          k &*= m
+          h ^= k
+          h &*= m
+          i += 1
+        end
+
+        tail = nblocks << 3
+        rem = len & 7
+        if rem > 0
+          t = 0_u64
+          j = rem - 1
+          while j >= 0
+            t = (t << 8) | ptr[tail + j].to_u64
+            j -= 1
+          end
+          h ^= t
+          h &*= m
+        end
+
+        h ^= h >> 47
+        h &*= m
+        h ^= h >> 47
+        h
       end
 
       # Builds a collision-free routing key from `(tenant_id, signal, partition_key)`.
@@ -61,6 +173,7 @@ module Querious
           @nodes << node_id
           append_vnodes_locked(node_id)
           @ring.sort!
+          publish_snapshot_locked
           true
         end
       end
@@ -75,7 +188,10 @@ module Querious
             append_vnodes_locked(node_id)
             changed = true
           end
-          @ring.sort! if changed
+          if changed
+            @ring.sort!
+            publish_snapshot_locked
+          end
         end
       end
 
@@ -85,6 +201,7 @@ module Querious
         @mutex.synchronize do
           return false unless @nodes.delete(node_id)
           @ring.reject! { |entry| entry.node_id == node_id }
+          publish_snapshot_locked
           true
         end
       end
@@ -101,10 +218,12 @@ module Querious
           end
         end
         new_ring.sort!
+        new_snap = new_ring.empty? ? RingSnapshot::EMPTY : RingSnapshot.new(new_ring, new_nodes.size)
 
         @mutex.synchronize do
           @nodes = new_nodes
           @ring = new_ring
+          @snapshot.set(new_snap, :release)
         end
       end
 
@@ -117,52 +236,78 @@ module Querious
       end
 
       def size : Int32
-        @mutex.synchronize { @nodes.size }
+        @snapshot.get(:acquire).node_count
       end
 
       def ring_size : Int32
-        @mutex.synchronize { @ring.size }
+        @snapshot.get(:acquire).hashes.size
       end
 
       def empty? : Bool
-        @mutex.synchronize { @nodes.empty? }
+        @snapshot.get(:acquire).empty?
       end
 
       # Returns the primary responsible node for an arbitrary routing key,
       # or `nil` if the ring is empty.
       def node_for(key : String) : String?
+        snap = @snapshot.get(:acquire)
+        return nil if snap.empty?
         key_hash = ConsistentHashRing.hash_key(key)
-        @mutex.synchronize do
-          return nil if @ring.empty?
-          idx = @ring.bsearch_index { |entry| entry.hash >= key_hash } || 0
-          @ring[idx].node_id
-        end
+        idx = snap.find_index(key_hash)
+        snap.nodes.to_unsafe[idx]
       end
 
       # Returns up to `count` distinct physical nodes walking clockwise from `key`'s
       # position on the ring (useful for replication factor N / failover routing).
       def nodes_for(key : String, count : Int32) : Array(String)
         return [] of String if count <= 0
+        snap = @snapshot.get(:acquire)
+        return [] of String if snap.empty?
+
         key_hash = ConsistentHashRing.hash_key(key)
+        target = count < snap.node_count ? count : snap.node_count
+        result = Array(String).new(target)
 
-        @mutex.synchronize do
-          return [] of String if @ring.empty?
-          target = count < @nodes.size ? count : @nodes.size
-          result = Array(String).new(target)
-          seen = Set(String).new
+        start_idx = snap.find_index(key_hash)
+        nodes_ptr = snap.nodes.to_unsafe
+        ring_len = snap.nodes.size
 
-          start_idx = @ring.bsearch_index { |entry| entry.hash >= key_hash } || 0
-          ring_len = @ring.size
-          ring_len.times do |offset|
-            node_id = @ring[(start_idx + offset) % ring_len].node_id
+        if target <= 8
+          idx = start_idx
+          ring_len.times do
+            node_id = nodes_ptr[idx]
+            idx += 1
+            idx = 0 if idx == ring_len
+
+            dup = false
+            j = 0
+            while j < result.size
+              if result.to_unsafe[j] == node_id
+                dup = true
+                break
+              end
+              j += 1
+            end
+            next if dup
+
+            result << node_id
+            break if result.size == target
+          end
+        else
+          seen = Set(String).new(initial_capacity: target)
+          idx = start_idx
+          ring_len.times do
+            node_id = nodes_ptr[idx]
+            idx += 1
+            idx = 0 if idx == ring_len
             next if seen.includes?(node_id)
             seen << node_id
             result << node_id
             break if result.size == target
           end
-
-          result
         end
+
+        result
       end
 
       # Deterministically routes `(tenant_id, signal, partition_key)` to a responsible node.
@@ -178,6 +323,11 @@ module Querious
         replicas : Int32,
       ) : Array(String)
         nodes_for(ConsistentHashRing.routing_key(tenant_id, signal, partition_key), replicas)
+      end
+
+      private def publish_snapshot_locked : Nil
+        snap = @ring.empty? ? RingSnapshot::EMPTY : RingSnapshot.new(@ring, @nodes.size)
+        @snapshot.set(snap, :release)
       end
 
       private def append_vnodes_locked(node_id : String) : Nil
