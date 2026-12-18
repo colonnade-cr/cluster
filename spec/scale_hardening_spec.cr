@@ -628,4 +628,86 @@ describe "Wave 1B: 500-Node SWIM Scalability & Epoch-Cached Topology" do
       end
     end
   end
+
+  describe "Strict Single-Ethernet-MTU (< 1400B) Default Datagram Guard" do
+    it "defaults SAFE_DATAGRAM_BYTES strictly under 1400B and trims Syn digests & events for long node IDs (plain and HMAC)" do
+      Querious::Cluster::GossipNode::SAFE_DATAGRAM_BYTES.should be < 1400
+
+      [nil, "mtu-1400-hmac-secret"].each do |secret|
+        node = Querious::Cluster::GossipNode.new(
+          node_id: "querious-coord-us-east-1a-prod-0000",
+          cluster_id: "mtu-1400-test",
+          gossip_interval: 10.seconds,
+          dead_node_timeout: 60.seconds,
+          cluster_secret: secret,
+        )
+        node.start
+        injector = UDPSocket.new(Socket::Family::INET)
+        client = UDPSocket.new(Socket::Family::INET)
+        client.bind("127.0.0.1", 0)
+        client.recv_buffer_size = 2 * 1024 * 1024
+        client.read_timeout = 300.milliseconds
+
+        begin
+          ip, port = Querious::Cluster.resolve_host_port(node.bound_addr)
+          target = Socket::IPAddress.new(ip, port)
+
+          # Register 80 peers with long 45-char K8s pod names + leave events to trigger both digest & event trimming
+          peers = Array(Querious::Cluster::NodeDelta).new(80) do |i|
+            nid = Querious::Cluster::NodeId.new(
+              "querious-ingester-us-east-1a-stateful-#{i.to_s.rjust(4, '0')}",
+              5_000_i64 + i,
+              "10.20.0.#{i + 1}:7280"
+            )
+            kv = {
+              Querious::Cluster::KEY_QUERY_ADDR => Querious::Cluster::VersionedValue.new("10.20.0.#{i + 1}:4319", 1_i64),
+              Querious::Cluster::KEY_ROLE       => Querious::Cluster::VersionedValue.new("ingester", 2_i64),
+            }
+            Querious::Cluster::NodeDelta.new(nid, 5_i64, 2_i64, kv)
+          end
+          send_peer_batch(injector, target, "mtu-1400-test", peers.first.node_id, peers, secret: secret)
+          wait_until(3.seconds) { node.tracked_node_count == 81 }.should be_true
+
+          # Trigger 5 leave events into dissemination queue
+          5.times do |k|
+            lv = Querious::Cluster::Leave.new("mtu-1400-test", peers[75 + k].node_id, 1_u64)
+            wire = secret ? Querious::Cluster::SignedEnvelope.seal(lv.to_json, secret).to_json : lv.to_json
+            injector.send(wire, to: target)
+          end
+          wait_until(2.seconds) { node.left_peer_ids.size == 5 }.should be_true
+
+          10.times do
+            syn = node.build_syn_message
+            wire = secret ? Querious::Cluster::SignedEnvelope.seal(syn.to_json, secret).to_json : syn.to_json
+            wire.bytesize.should be < 1400
+            syn.digest.has_key?("querious-coord-us-east-1a-prod-0000").should be_true
+          end
+
+          # Fresh joiner Syn -> every SynAck / Ack response datagram must stay strictly < 1400 bytes!
+          local = client.local_address
+          joiner_id = Querious::Cluster::NodeId.new("joiner-mtu", 99_i64, Querious::Cluster.format_host_port(local.address, local.port))
+          jsyn = Querious::Cluster::Syn.new("mtu-1400-test", joiner_id, {"joiner-mtu" => 1_i64})
+          jwire = secret ? Querious::Cluster::SignedEnvelope.seal(jsyn.to_json, secret).to_json : jsyn.to_json
+          client.send(jwire, to: target)
+
+          received = 0
+          buf = Bytes.new(4096)
+          loop do
+            begin
+              n, _ = client.receive(buf)
+            rescue IO::TimeoutError
+              break
+            end
+            n.should be < 1400
+            received += 1
+          end
+          received.should be > 5
+        ensure
+          client.close
+          injector.close
+          node.shutdown
+        end
+      end
+    end
+  end
 end

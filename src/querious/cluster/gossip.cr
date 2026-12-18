@@ -304,11 +304,11 @@ module Querious
     #   counters, indirect probing (`PingReq` / `Ping` / `PingAck`), and self-refutation
     # - Optional HMAC-SHA256 authenticated & replay-protected UDP envelopes (`cluster_secret`)
     # - Dead/Left peer TTL eviction to prevent unbounded memory growth under pod churn
-    # - Automatic datagram chunking under `SAFE_DATAGRAM_BYTES` (32 KiB)
+    # - Automatic datagram chunking under `SAFE_DATAGRAM_BYTES` (1,380 bytes, single Ethernet MTU)
     # - Graceful `Leave` broadcast and epidemic dissemination
     class GossipNode
       MAX_DATAGRAM_BYTES         = 65_535
-      SAFE_DATAGRAM_BYTES        = 32_768
+      SAFE_DATAGRAM_BYTES        =  1_380
       MIN_DATAGRAM_BYTES         =    512
       DEFAULT_FANOUT             =      3
       INDIRECT_PROBE_FANOUT      =      2
@@ -886,7 +886,7 @@ module Querious
             delta = compute_delta_locked(msg.digest, msg.sender.id, now)
             ensure_self_refutation_delta_locked(delta) if refuted
             digest = compute_digest_locked(now, priority_peer_id: msg.sender.id)
-            chunked = build_chunked_syn_ack(digest, delta)
+            chunked = build_chunked_syn_ack(digest, delta, priority_peer_id: msg.sender.id)
             chunked.each { |m| replies << {remote_addr, m} }
           when SynAck
             record_sender_locked(msg.sender, now)
@@ -1591,10 +1591,58 @@ module Querious
         end
       end
 
-      private def build_sized_syn(digest : Hash(String, Int64), events : Array(NodeDelta)) : Syn
-        return Syn.new(@cluster_id, @node_id, digest, events) if events.empty?
+      private def trim_digest_to_budget(
+        digest : Hash(String, Int64),
+        base_empty_digest_size : Int32,
+        priority_peer_id : String? = nil,
+      ) : {Hash(String, Int64), Int32}
+        running = base_empty_digest_size
+        trimmed = Hash(String, Int64).new(initial_capacity: digest.size)
 
+        # Always prioritize self and priority_peer_id first so liveness & direct peer sync never starve.
+        self_id = @node_id.id
+        if v = digest[self_id]?
+          entry_sz = fragment_wire_bytes("#{self_id.to_json}:#{v}")
+          trimmed[self_id] = v
+          running += entry_sz
+        end
+        if prio = priority_peer_id
+          if prio != self_id
+            if v = digest[prio]?
+              entry_sz = fragment_wire_bytes("#{prio.to_json}:#{v}") + (trimmed.empty? ? 0 : 1)
+              if running + entry_sz <= @max_datagram_bytes
+                trimmed[prio] = v
+                running += entry_sz
+              end
+            end
+          end
+        end
+
+        digest.each do |id, ver|
+          next if trimmed.has_key?(id)
+          entry_sz = fragment_wire_bytes("#{id.to_json}:#{ver}") + (trimmed.empty? ? 0 : 1)
+          if running + entry_sz <= @max_datagram_bytes
+            trimmed[id] = ver
+            running += entry_sz
+          else
+            @datagrams_chunked.add(1_i64)
+            break
+          end
+        end
+
+        {trimmed, running}
+      end
+
+      private def build_sized_syn(digest : Hash(String, Int64), events : Array(NodeDelta)) : Syn
         base_size = wire_size(Syn.new(@cluster_id, @node_id, digest, [] of NodeDelta))
+        sized_digest = digest
+        if base_size > @max_datagram_bytes
+          empty_sz = wire_size(Syn.new(@cluster_id, @node_id, {} of String => Int64, [] of NodeDelta))
+          sized_digest, base_size = trim_digest_to_budget(digest, empty_sz)
+        end
+
+        return Syn.new(@cluster_id, @node_id, sized_digest, events) if events.empty?
+
         running_size = base_size
         kept = Array(NodeDelta).new(events.size)
 
@@ -1610,18 +1658,25 @@ module Querious
         end
 
         @datagrams_chunked.add(1_i64) if kept.size < events.size
-        Syn.new(@cluster_id, @node_id, digest, kept)
+        Syn.new(@cluster_id, @node_id, sized_digest, kept)
       end
 
       private def build_chunked_syn_ack(
         digest : Hash(String, Int64),
         deltas : Array(NodeDelta),
+        priority_peer_id : String? = nil,
       ) : Array(GossipMessage)
-        if deltas.empty?
-          return [SynAck.new(@cluster_id, @node_id, digest, deltas).as(GossipMessage)]
+        syn_ack_base = wire_size(SynAck.new(@cluster_id, @node_id, digest, [] of NodeDelta))
+        sized_digest = digest
+        if syn_ack_base > @max_datagram_bytes
+          empty_sz = wire_size(SynAck.new(@cluster_id, @node_id, {} of String => Int64, [] of NodeDelta))
+          sized_digest, syn_ack_base = trim_digest_to_budget(digest, empty_sz, priority_peer_id: priority_peer_id)
         end
 
-        syn_ack_base = wire_size(SynAck.new(@cluster_id, @node_id, digest, [] of NodeDelta))
+        if deltas.empty?
+          return [SynAck.new(@cluster_id, @node_id, sized_digest, deltas).as(GossipMessage)]
+        end
+
         delta_sizes = Array(Int32).new(deltas.size)
         total_size = syn_ack_base
         deltas.each_with_index do |delta, i|
@@ -1631,7 +1686,7 @@ module Querious
         end
 
         if total_size <= @max_datagram_bytes
-          return [SynAck.new(@cluster_id, @node_id, digest, deltas).as(GossipMessage)]
+          return [SynAck.new(@cluster_id, @node_id, sized_digest, deltas).as(GossipMessage)]
         end
 
         @datagrams_chunked.add(1_i64)
@@ -1654,7 +1709,7 @@ module Querious
           end
         end
 
-        messages << SynAck.new(@cluster_id, @node_id, digest, first_chunk).as(GossipMessage)
+        messages << SynAck.new(@cluster_id, @node_id, sized_digest, first_chunk).as(GossipMessage)
 
         if idx < pieces.size
           pack_acks_with_sizes(pieces[idx..], ack_base, messages)
