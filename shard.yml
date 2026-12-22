@@ -14,3 +14,6 @@ dependencies:
   swim:
     github: Qard/swim.cr
     branch: main
+  consistent-hash:
+    github: algo-cr/consistent-hash
+    branch: main
