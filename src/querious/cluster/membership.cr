@@ -1,3 +1,4 @@
+require "sync"
 require "./seed_source"
 require "./gossip"
 require "./consistent_hash"
@@ -70,7 +71,7 @@ module Querious
       getter gossip_listen_addr : String
       getter gossip_advertise_addr : String?
       getter query_addr : String
-      getter seeds : SeedSource
+      getter seeds : Swim::SeedSource
       getter gossip_interval : Time::Span
       getter dead_node_timeout : Time::Span
       getter initial_kv : Hash(String, String)
@@ -93,7 +94,7 @@ module Querious
         @gossip_listen_addr : String = "127.0.0.1:0",
         @gossip_advertise_addr : String? = nil,
         @query_addr : String = "127.0.0.1:4319",
-        @seeds : SeedSource = SeedSource.static([] of String),
+        @seeds : Swim::SeedSource = SeedSource.static([] of String),
         @gossip_interval : Time::Span = 500.milliseconds,
         @dead_node_timeout : Time::Span = 10.seconds,
         @initial_kv : Hash(String, String) = {} of String => String,
@@ -129,7 +130,7 @@ module Querious
 
       @draining : Atomic(Int32)
       @topology_epoch : Atomic(UInt64)
-      @cache_mutex : Mutex
+      @cache_mutex : Sync::RWLock
       @cached_epoch : UInt64
       @cached_live_peers : Array(PeerInfo)
       @cached_peers_by_id : Hash(String, PeerInfo)
@@ -141,12 +142,12 @@ module Querious
       @cached_all_ring : ConsistentHashRing?
       @cached_compactor_ring : ConsistentHashRing?
       @cached_custom_rings : Hash({NodeRole?, Int32, Bool}, ConsistentHashRing)
-      @seed_source : SeedSource?
+      @seed_source : Swim::SeedSource?
       @seed_refresh_interval : Time::Span
       @seed_refresh_running : Atomic(Int32)
       @stop_channel : Channel(Nil)
       @seed_done_channel : Channel(Nil)
-      @lease_mutex : Mutex
+      @lease_mutex : Sync::Mutex
       @compaction_lease : DistributedLease?
 
       protected def initialize(
@@ -156,7 +157,7 @@ module Querious
         @gossip_node : GossipNode,
         initial_draining : Bool = false,
         @role : NodeRole = NodeRole::All,
-        @seed_source : SeedSource? = nil,
+        @seed_source : Swim::SeedSource? = nil,
         @seed_refresh_interval : Time::Span = 30.seconds,
         @lease_manager : LeaseManager? = nil,
         @compaction_lease_name : String = "compaction",
@@ -164,7 +165,7 @@ module Querious
       )
         @draining = Atomic(Int32).new(initial_draining ? 1 : 0)
         @topology_epoch = Atomic(UInt64).new(0_u64)
-        @cache_mutex = Mutex.new
+        @cache_mutex = Sync::RWLock.new
         @cached_epoch = 0_u64
         @cached_live_peers = [] of PeerInfo
         @cached_peers_by_id = {} of String => PeerInfo
@@ -179,7 +180,7 @@ module Querious
         @seed_refresh_running = Atomic(Int32).new(0)
         @stop_channel = Channel(Nil).new(1)
         @seed_done_channel = Channel(Nil).new(1)
-        @lease_mutex = Mutex.new
+        @lease_mutex = Sync::Mutex.new
         @compaction_lease = nil
 
         start_seed_refresh_loop if @seed_source.try(&.dynamic?) && @seed_refresh_interval > Time::Span::ZERO
@@ -267,7 +268,11 @@ module Querious
       # Returns all live non-self peers whose `KEY_DRAINING != "true"`, sorted by `node_id`.
       # Cached per topology epoch for O(1) read-path access without cloning `GossipNode` state.
       def live_peers : Array(PeerInfo)
-        @cache_mutex.synchronize do
+        epoch = topology_epoch
+        if peers = @cache_mutex.read { @cached_epoch != 0_u64 && @cached_epoch == epoch ? @cached_live_peers : nil }
+          return peers
+        end
+        @cache_mutex.write do
           ensure_cache_fresh_locked
           @cached_live_peers
         end
@@ -276,14 +281,13 @@ module Querious
       # Returns all live non-draining peers capable of serving `role`
       # (including `NodeRole::All` nodes), sorted by `node_id`.
       def live_peers_with_role(role : NodeRole) : Array(PeerInfo)
-        @cache_mutex.synchronize do
+        epoch = topology_epoch
+        if peers = @cache_mutex.read { @cached_epoch != 0_u64 && @cached_epoch == epoch ? cached_peers_for_role_locked(role) : nil }
+          return peers
+        end
+        @cache_mutex.write do
           ensure_cache_fresh_locked
-          case role
-          when NodeRole::Ingester    then @cached_ingester_peers
-          when NodeRole::QueryWorker then @cached_query_worker_peers
-          when NodeRole::Compactor   then @cached_compactor_peers
-          else                            @cached_live_peers.select { |peer| peer.role.serves?(role) }
-          end
+          cached_peers_for_role_locked(role)
         end
       end
 
@@ -321,7 +325,11 @@ module Querious
         vnodes : Int32 = ConsistentHashRing::DEFAULT_VNODES,
         include_self : Bool = true,
       ) : ConsistentHashRing
-        @cache_mutex.synchronize do
+        epoch = topology_epoch
+        if ring = @cache_mutex.read { @cached_epoch != 0_u64 && @cached_epoch == epoch ? cached_hash_ring_locked?(role, vnodes, include_self) : nil }
+          return ring
+        end
+        @cache_mutex.write do
           ensure_cache_fresh_locked
           hash_ring_locked(role, vnodes, include_self)
         end
@@ -360,7 +368,15 @@ module Querious
         replicas : Int32 = 2,
       ) : Array(PeerInfo)
         return [] of PeerInfo if replicas <= 0
-        ring, peers_by_id = @cache_mutex.synchronize do
+        epoch = topology_epoch
+        cached = @cache_mutex.read do
+          if @cached_epoch != 0_u64 && @cached_epoch == epoch
+            if r = @cached_ingester_ring
+              {r, @cached_peers_by_id}
+            end
+          end
+        end
+        ring, peers_by_id = cached || @cache_mutex.write do
           ensure_cache_fresh_locked
           {hash_ring_locked(NodeRole::Ingester, ConsistentHashRing::DEFAULT_VNODES, true), @cached_peers_by_id}
         end
@@ -379,7 +395,15 @@ module Querious
       # (including self if eligible) using the epoch-cached query-worker `ConsistentHashRing`
       # for cache-affine split placement.
       def query_worker_for_split(split_key : String) : PeerInfo?
-        ring, peers_by_id = @cache_mutex.synchronize do
+        epoch = topology_epoch
+        cached = @cache_mutex.read do
+          if @cached_epoch != 0_u64 && @cached_epoch == epoch
+            if r = @cached_query_worker_ring
+              {r, @cached_peers_by_id}
+            end
+          end
+        end
+        ring, peers_by_id = cached || @cache_mutex.write do
           ensure_cache_fresh_locked
           {hash_ring_locked(NodeRole::QueryWorker, ConsistentHashRing::DEFAULT_VNODES, true), @cached_peers_by_id}
         end
@@ -397,7 +421,7 @@ module Querious
 
         resolved = begin
           src.resolve_once(self_advertise_addr: @gossip_addr)
-        rescue ClusterError | Socket::Error | IO::Error
+        rescue ClusterError | Swim::Error | Socket::Error | IO::Error
           [] of String
         end
 
@@ -506,7 +530,10 @@ module Querious
         return if @cached_epoch != 0_u64 && @cached_epoch == topology_epoch
 
         local_before = @topology_epoch.get
-        peer_states, self_kv, gossip_ver = @gossip_node.live_topology_snapshot
+        snap = @gossip_node.topology_snapshot
+        peer_states = snap.peers
+        self_kv = snap.self_kv
+        gossip_ver = snap.version
 
         peers = Array(PeerInfo).new(peer_states.size)
         peers_by_id = Hash(String, PeerInfo).new(initial_capacity: peer_states.size + 1)
@@ -561,6 +588,28 @@ module Querious
         @cached_compactor_ring = nil
         @cached_custom_rings.clear
         @cached_epoch = gossip_ver + local_before
+      end
+
+      private def cached_peers_for_role_locked(role : NodeRole) : Array(PeerInfo)
+        case role
+        when NodeRole::Ingester    then @cached_ingester_peers
+        when NodeRole::QueryWorker then @cached_query_worker_peers
+        when NodeRole::Compactor   then @cached_compactor_peers
+        else                            @cached_live_peers.select { |peer| peer.role.serves?(role) }
+        end
+      end
+
+      private def cached_hash_ring_locked?(role : NodeRole?, vnodes : Int32, include_self : Bool) : ConsistentHashRing?
+        if vnodes == ConsistentHashRing::DEFAULT_VNODES && include_self
+          case role
+          when NodeRole::Ingester    then return @cached_ingester_ring
+          when NodeRole::QueryWorker then return @cached_query_worker_ring
+          when NodeRole::Compactor   then return @cached_compactor_ring
+          when nil                   then return @cached_all_ring
+          end
+        end
+
+        @cached_custom_rings[{role, vnodes, include_self}]?
       end
 
       private def hash_ring_locked(role : NodeRole?, vnodes : Int32, include_self : Bool) : ConsistentHashRing

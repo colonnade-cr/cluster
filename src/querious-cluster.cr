@@ -1,4 +1,4 @@
-require "querious-columnar"
+require "querious-common"
 require "./querious/cluster/seed_source"
 require "./querious/cluster/consistent_hash"
 require "./querious/cluster/gossip"

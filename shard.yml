@@ -8,6 +8,9 @@ description: |
 crystal: '>= 1.22.0'
 license: MIT
 dependencies:
-  querious-columnar:
-    github: querious-cr/columnar
+  querious-common:
+    github: querious-cr/common
+    branch: main
+  swim:
+    github: Qard/swim.cr
     branch: main

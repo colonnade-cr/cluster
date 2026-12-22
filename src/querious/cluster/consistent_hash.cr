@@ -1,4 +1,5 @@
 require "atomic"
+require "sync"
 
 module Querious
   module Cluster
@@ -100,14 +101,14 @@ module Querious
 
       getter vnodes : Int32
 
-      @mutex : Mutex
+      @mutex : Sync::Mutex
       @nodes : Set(String)
       @ring : Array(RingEntry)
       @snapshot : Atomic(RingSnapshot)
 
       def initialize(nodes : Enumerable(String) = [] of String, @vnodes : Int32 = DEFAULT_VNODES)
         raise ArgumentError.new("vnodes must be positive, got #{@vnodes}") if @vnodes <= 0
-        @mutex = Mutex.new
+        @mutex = Sync::Mutex.new
         @nodes = Set(String).new
         @ring = [] of RingEntry
         @snapshot = Atomic(RingSnapshot).new(RingSnapshot::EMPTY)

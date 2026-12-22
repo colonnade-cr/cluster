@@ -1,5 +1,6 @@
 require "json"
 require "atomic"
+require "sync"
 require "./gossip"
 
 module Querious
@@ -69,18 +70,18 @@ module Querious
     class InMemoryLeaseStore
       include LeaseBackend
 
-      @mutex : Mutex
+      @mutex : Sync::RWLock
       @objects : Hash(String, LeaseObject)
       @version : UInt64
 
       def initialize
-        @mutex = Mutex.new
+        @mutex = Sync::RWLock.new
         @objects = {} of String => LeaseObject
         @version = 0_u64
       end
 
       def get(key : String) : LeaseObject?
-        @mutex.synchronize do
+        @mutex.read do
           if obj = @objects[key]?
             LeaseObject.new(obj.data.dup, obj.etag)
           end
@@ -88,7 +89,7 @@ module Querious
       end
 
       def put_if_absent(key : String, data : Bytes) : String?
-        @mutex.synchronize do
+        @mutex.write do
           return nil if @objects.has_key?(key)
           etag = next_etag_locked
           @objects[key] = LeaseObject.new(data.dup, etag)
@@ -97,7 +98,7 @@ module Querious
       end
 
       def put_if_match(key : String, data : Bytes, expected_etag : String) : String?
-        @mutex.synchronize do
+        @mutex.write do
           existing = @objects[key]?
           return nil unless existing && existing.etag == expected_etag
           etag = next_etag_locked
@@ -107,7 +108,7 @@ module Querious
       end
 
       def put(key : String, data : Bytes) : String
-        @mutex.synchronize do
+        @mutex.write do
           etag = next_etag_locked
           @objects[key] = LeaseObject.new(data.dup, etag)
           etag
@@ -115,7 +116,7 @@ module Querious
       end
 
       def delete(key : String, expected_etag : String? = nil) : Bool
-        @mutex.synchronize do
+        @mutex.write do
           existing = @objects[key]?
           return false unless existing
           if expected_etag && existing.etag != expected_etag
@@ -127,7 +128,7 @@ module Querious
       end
 
       def size : Int32
-        @mutex.synchronize { @objects.size }
+        @mutex.read { @objects.size }
       end
 
       private def next_etag_locked : String
@@ -231,10 +232,10 @@ module Querious
       getter ttl : Time::Span
 
       @manager : LeaseManager
-      @mutex : Mutex
+      @mutex : Sync::Mutex
       @etag : String?
       @acquired_at_ms : Int64
-      @local_expires_mono : Time::Span
+      @local_expires_mono_ns : Atomic(Int64)
       @active : Atomic(Int32)
       @renewing : Atomic(Int32)
       @stop_channel : Channel(Nil)?
@@ -250,19 +251,22 @@ module Querious
         @etag : String? = nil,
         local_expires_mono : Time::Span? = nil,
       )
-        @mutex = Mutex.new
-        @local_expires_mono = local_expires_mono || (Cluster.monotonic_now + @ttl)
+        @mutex = Sync::Mutex.new
+        expires_mono = local_expires_mono || (Cluster.monotonic_now + @ttl)
+        @local_expires_mono_ns = Atomic(Int64).new(span_to_ns(expires_mono))
         @active = Atomic(Int32).new(1)
         @renewing = Atomic(Int32).new(0)
       end
 
-      # Fast local check: true iff the lease has not been released/lost and its local
-      # monotonic expiry deadline has not elapsed.
+      # Fast lock-free local check: true iff the lease has not been released/lost and its
+      # local monotonic expiry deadline has not elapsed.
       def valid? : Bool
         return false unless @active.get == 1
-        @mutex.synchronize do
-          Cluster.monotonic_now < @local_expires_mono
-        end
+        span_to_ns(Cluster.monotonic_now) < @local_expires_mono_ns.get
+      end
+
+      private def span_to_ns(span : Time::Span) : Int64
+        span.to_i * 1_000_000_000_i64 + span.nanoseconds
       end
 
       # Authoritatively verifies with the backing lease store that `token` is the
@@ -364,7 +368,7 @@ module Querious
       protected def update_renewal(new_etag : String?, new_local_expires_mono : Time::Span) : Nil
         @mutex.synchronize do
           @etag = new_etag
-          @local_expires_mono = new_local_expires_mono
+          @local_expires_mono_ns.set(span_to_ns(new_local_expires_mono))
         end
       end
 
@@ -405,7 +409,7 @@ module Querious
       getter key_prefix : String
 
       @clock : Proc(Int64)
-      @mutex : Mutex
+      @mutex : Sync::RWLock
       @max_seen_tokens : Hash(String, UInt64)
 
       def initialize(
@@ -413,7 +417,7 @@ module Querious
         @key_prefix : String = "leases/",
         @clock : Proc(Int64) = -> { Time.utc.to_unix_ms },
       )
-        @mutex = Mutex.new
+        @mutex = Sync::RWLock.new
         @max_seen_tokens = {} of String => UInt64
       end
 
@@ -606,7 +610,7 @@ module Querious
       def verify_fencing_token(lease_name : String, token : UInt64, holder_id : String? = nil) : Bool
         return false if token == 0_u64
 
-        max_seen = @mutex.synchronize { @max_seen_tokens[lease_name]? || 0_u64 }
+        max_seen = @mutex.read { @max_seen_tokens[lease_name]? || 0_u64 }
         return false if token < max_seen
 
         record = read_record(lease_name)
@@ -623,7 +627,7 @@ module Querious
 
       # Returns the highest fencing token observed by this manager for `lease_name`.
       def highest_seen_token(lease_name : String) : UInt64
-        @mutex.synchronize { @max_seen_tokens[lease_name]? || 0_u64 }
+        @mutex.read { @max_seen_tokens[lease_name]? || 0_u64 }
       end
 
       private def lease_key(lease_name : String) : String
@@ -641,7 +645,7 @@ module Querious
       end
 
       private def next_token_from(lease_name : String, observed : UInt64) : UInt64
-        @mutex.synchronize do
+        @mutex.read do
           prev = @max_seen_tokens[lease_name]? || 0_u64
           base = observed > prev ? observed : prev
           base + 1_u64
@@ -649,7 +653,8 @@ module Querious
       end
 
       private def record_seen_token(lease_name : String, token : UInt64) : Nil
-        @mutex.synchronize do
+        return if @mutex.read { (@max_seen_tokens[lease_name]? || 0_u64) >= token }
+        @mutex.write do
           prev = @max_seen_tokens[lease_name]? || 0_u64
           @max_seen_tokens[lease_name] = token if token > prev
         end
