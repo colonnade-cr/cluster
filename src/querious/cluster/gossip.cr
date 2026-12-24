@@ -8,26 +8,72 @@ module Querious
       Swim.monotonic_now
     end
 
+    # Lifecycle state of a cluster member (`Alive`, `Suspect`, `Dead`, `Left`).
     alias MemberState = Swim::MemberState
+
+    # Unique identity of a cluster member (`id`, `gossip_addr`, and `generation_id`).
     alias NodeId = Swim::NodeId
+
+    # Replicated key-value entry tagged with a Lamport version counter.
     alias VersionedValue = Swim::VersionedValue
+
+    # Full replicated state of a cluster member, including its `NodeId`, `MemberState`,
+    # and versioned key-value map.
     alias NodeState = Swim::NodeState
+
+    # Incremental state update exchanged during Scuttlebutt anti-entropy rounds.
     alias NodeDelta = Swim::NodeDelta
+
+    # Point-in-time immutable snapshot of peer states, local KV entries, and topology version.
     alias TopologySnapshot = Swim::TopologySnapshot
+
+    # Callback interface for observing SWIM membership join, update, suspect, and leave events.
     alias EventDelegate = Swim::EventDelegate
+
+    # HMAC-authenticated wire envelope wrapping serialized gossip datagrams.
     alias SignedEnvelope = Swim::SignedEnvelope
+
+    # Union of all SWIM/Scuttlebutt wire message variants.
     alias GossipMessage = Swim::GossipMessage
+
+    # Anti-entropy synchronization request carrying the sender's digest.
     alias Syn = Swim::Syn
+
+    # Anti-entropy synchronization response carrying missing deltas and receiver digest.
     alias SynAck = Swim::SynAck
+
+    # Anti-entropy acknowledgment carrying the final set of missing deltas.
     alias Ack = Swim::Ack
+
+    # Direct SWIM failure-detection probe message.
     alias Ping = Swim::Ping
+
+    # Indirect SWIM failure-detection probe forwarded through an intermediary peer.
     alias PingReq = Swim::PingReq
+
+    # Positive acknowledgment responding to a SWIM `Ping` or `PingReq`.
     alias PingAck = Swim::PingAck
+
+    # Graceful departure announcement broadcast when a node leaves the cluster.
     alias Leave = Swim::Leave
 
     # Thin `Querious::Cluster` wrapper around `Swim::Node` preserving the default
     # `"querious"` cluster ID and raising `ClusterError` on configuration/bind errors.
+    #
+    # ```
+    # node = Querious::Cluster::GossipNode.new(
+    #   node_id: "node-1",
+    #   cluster_id: "analytics",
+    #   listen_addr: "127.0.0.1:0",
+    # )
+    # node.start
+    # node.set_key("role", "ingester")
+    # node.shutdown
+    # ```
     class GossipNode < Swim::Node
+      # Creates a new SWIM/Scuttlebutt gossip node bound to `listen_addr`.
+      #
+      # Raises `ClusterError` if configuration validation or UDP socket binding fails.
       def initialize(
         node_id : String,
         cluster_id : String = "querious",

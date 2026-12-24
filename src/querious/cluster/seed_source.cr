@@ -35,17 +35,23 @@ module Querious
     # auto_seeds = Querious::Cluster::SeedSource.from_env
     # ```
     abstract class SeedSource < Swim::SeedSource
-      DEFAULT_SEEDS_ENV       = "SEQUINS_SEEDS"
+      # Default environment variable containing comma-separated static seed addresses.
+      DEFAULT_SEEDS_ENV = "SEQUINS_SEEDS"
+
+      # Default environment variable containing a Kubernetes headless service `host:port`.
       DEFAULT_K8S_SERVICE_ENV = "SEQUINS_K8S_SERVICE"
 
+      # Creates a static `SeedSource` from an explicit array of `host:port` addresses.
       def self.static(addrs : Array(String)) : SeedSource
         Static.new(addrs)
       end
 
+      # Creates an environment-variable `SeedSource` reading comma-separated addresses from `env_var`.
       def self.env(env_var : String = DEFAULT_SEEDS_ENV) : SeedSource
         Env.new(env_var)
       end
 
+      # Creates a DNS-backed `SeedSource` that resolves A/AAAA records for `host_port`.
       def self.dns(
         host_port : String,
         timeout : Time::Span = 30.seconds,
@@ -79,22 +85,27 @@ module Querious
       class Static < SeedSource
         @inner : Swim::SeedSource::Static
 
+        # Creates a static seed source from `addrs`.
         def initialize(addrs : Array(String))
           @inner = Swim::SeedSource::Static.new(addrs)
         end
 
+        # Returns the configured list of seed `host:port` addresses.
         def addrs : Array(String)
           @inner.addrs
         end
 
+        # Returns the static seed list, excluding `self_advertise_addr` if present.
         def resolve(self_advertise_addr : String? = nil) : Array(String)
           @inner.resolve(self_advertise_addr: self_advertise_addr)
         end
 
+        # Performs a single non-blocking resolution of the static seed list.
         def resolve_once(self_advertise_addr : String? = nil) : Array(String)
           @inner.resolve_once(self_advertise_addr: self_advertise_addr)
         end
 
+        # Returns `false` because static seed lists do not change dynamically.
         def dynamic? : Bool
           @inner.dynamic?
         end
@@ -104,22 +115,27 @@ module Querious
       class Env < SeedSource
         @inner : Swim::SeedSource::Env
 
+        # Creates an environment-variable seed source reading from `env_var`.
         def initialize(env_var : String = DEFAULT_SEEDS_ENV)
           @inner = Swim::SeedSource::Env.new(env_var)
         end
 
+        # Returns the name of the environment variable inspected for seeds.
         def env_var : String
           @inner.env_var
         end
 
+        # Reads and parses seed addresses from `env_var`, excluding `self_advertise_addr`.
         def resolve(self_advertise_addr : String? = nil) : Array(String)
           @inner.resolve(self_advertise_addr: self_advertise_addr)
         end
 
+        # Performs a single non-blocking read of `env_var`.
         def resolve_once(self_advertise_addr : String? = nil) : Array(String)
           @inner.resolve_once(self_advertise_addr: self_advertise_addr)
         end
 
+        # Returns `false` because environment variables are resolved once on join.
         def dynamic? : Bool
           @inner.dynamic?
         end
@@ -130,6 +146,8 @@ module Querious
       class Dns < SeedSource
         @inner : Swim::SeedSource::Dns
 
+        # Creates a DNS seed source targeting `host_port`, polling every `poll_interval`
+        # for up to `timeout` during initial join.
         def initialize(
           host_port : String,
           timeout : Time::Span = 30.seconds,
@@ -138,30 +156,38 @@ module Querious
           @inner = Swim::SeedSource::Dns.new(host_port, timeout: timeout, poll_interval: poll_interval)
         end
 
+        # Returns the target `hostname:port` queried via DNS.
         def host_port : String
           @inner.host_port
         end
 
+        # Returns the maximum wait duration for initial peer discovery.
         def timeout : Time::Span
           @inner.timeout
         end
 
+        # Returns the delay between consecutive DNS polling attempts.
         def poll_interval : Time::Span
           @inner.poll_interval
         end
 
+        # Resolves `host_port` via DNS, retrying until at least one non-self peer is found
+        # or `timeout` elapses. Raises `ClusterError` on invalid `host_port` or DNS failure.
         def resolve(self_advertise_addr : String? = nil) : Array(String)
           @inner.resolve(self_advertise_addr: self_advertise_addr)
         rescue ex : Swim::Error
           raise ClusterError.new(ex.message, cause: ex)
         end
 
+        # Performs a single non-blocking DNS lookup for `host_port`.
+        # Raises `ClusterError` on invalid `host_port` or DNS failure.
         def resolve_once(self_advertise_addr : String? = nil) : Array(String)
           @inner.resolve_once(self_advertise_addr: self_advertise_addr)
         rescue ex : Swim::Error
           raise ClusterError.new(ex.message, cause: ex)
         end
 
+        # Returns `true` because DNS records may change over time and warrant periodic refresh.
         def dynamic? : Bool
           @inner.dynamic?
         end

@@ -9,13 +9,25 @@ module Querious
     struct LeaseRecord
       include JSON::Serializable
 
+      # Logical name of the distributed lease.
       getter lease_name : String
+
+      # Identifier of the node holding the lease (empty string when released).
       getter holder_id : String
+
+      # Strictly monotonic epoch counter incremented on every acquisition or takeover.
       getter fencing_token : UInt64
+
+      # UTC Unix epoch timestamp in milliseconds when the lease was originally acquired.
       getter acquired_at_ms : Int64
+
+      # UTC Unix epoch timestamp in milliseconds of the most recent renewal.
       getter renewed_at_ms : Int64
+
+      # UTC Unix epoch timestamp in milliseconds when the lease expires.
       getter expires_at_ms : Int64
 
+      # Creates a new `LeaseRecord` with explicit fencing token and millisecond timestamps.
       def initialize(
         @lease_name : String,
         @holder_id : String,
@@ -26,10 +38,14 @@ module Querious
       )
       end
 
+      # Returns `true` if the lease has been released (empty `holder_id`) or `now_ms`
+      # has reached or passed `expires_at_ms`.
       def expired?(now_ms : Int64 = Time.utc.to_unix_ms) : Bool
         @holder_id.empty? || now_ms >= @expires_at_ms
       end
 
+      # Returns the remaining time until `expires_at_ms` relative to `now_ms`,
+      # clamped at `Time::Span::ZERO`.
       def remaining(now_ms : Int64 = Time.utc.to_unix_ms) : Time::Span
         diff = @expires_at_ms - now_ms
         diff > 0 ? diff.milliseconds : Time::Span::ZERO
@@ -38,9 +54,13 @@ module Querious
 
     # Raw object bytes paired with its optimistic-concurrency version tag (ETag).
     struct LeaseObject
+      # Raw serialized lease payload bytes.
       getter data : Bytes
+
+      # Backend-assigned optimistic concurrency version tag (ETag).
       getter etag : String
 
+      # Creates a `LeaseObject` from raw payload bytes and its ETag.
       def initialize(@data : Bytes, @etag : String)
       end
     end
@@ -50,10 +70,22 @@ module Querious
     # Keeps `querious-cluster` decoupled from specific object-store implementations
     # (S3, GCS, Azure, `querious-object-store`, etcd, etc.).
     module LeaseBackend
+      # Fetches the object and its current ETag for `key`, or `nil` if absent.
       abstract def get(key : String) : LeaseObject?
+
+      # Atomically creates `key` with `data` only if it does not already exist.
+      # Returns the assigned ETag on success, or `nil` if `key` already exists.
       abstract def put_if_absent(key : String, data : Bytes) : String?
+
+      # Atomically overwrites `key` with `data` only if its current ETag matches
+      # `expected_etag`. Returns the new ETag on success, or `nil` on mismatch.
       abstract def put_if_match(key : String, data : Bytes, expected_etag : String) : String?
+
+      # Unconditionally writes `data` to `key` and returns the new ETag.
       abstract def put(key : String, data : Bytes) : String
+
+      # Deletes `key`, optionally guarded by `expected_etag`.
+      # Returns `true` if the object was deleted, `false` otherwise.
       abstract def delete(key : String, expected_etag : String? = nil) : Bool
 
       # When `true`, `CasLeaseManager` uses single-key `put_if_match` ETag CAS for
@@ -67,6 +99,12 @@ module Querious
 
     # Thread-safe in-memory CAS store implementing `LeaseBackend` with monotonic ETags.
     # Ideal for testing, embedded single-process clusters, and local development.
+    #
+    # ```
+    # store = Querious::Cluster::InMemoryLeaseStore.new
+    # etag = store.put_if_absent("leases/compaction", "v1".to_slice)
+    # store.get("leases/compaction").try(&.etag) # => etag
+    # ```
     class InMemoryLeaseStore
       include LeaseBackend
 
@@ -74,12 +112,14 @@ module Querious
       @objects : Hash(String, LeaseObject)
       @version : UInt64
 
+      # Creates an empty thread-safe in-memory CAS lease store.
       def initialize
         @mutex = Sync::RWLock.new
         @objects = {} of String => LeaseObject
         @version = 0_u64
       end
 
+      # Returns a defensive copy of the stored `LeaseObject` for `key`, or `nil` if absent.
       def get(key : String) : LeaseObject?
         @mutex.read do
           if obj = @objects[key]?
@@ -88,6 +128,8 @@ module Querious
         end
       end
 
+      # Atomically inserts `data` at `key` if absent and returns its generated ETag,
+      # or `nil` if `key` already exists.
       def put_if_absent(key : String, data : Bytes) : String?
         @mutex.write do
           return nil if @objects.has_key?(key)
@@ -97,6 +139,8 @@ module Querious
         end
       end
 
+      # Atomically replaces `key` with `data` only if its current ETag matches
+      # `expected_etag`, returning the new ETag or `nil` on conflict.
       def put_if_match(key : String, data : Bytes, expected_etag : String) : String?
         @mutex.write do
           existing = @objects[key]?
@@ -107,6 +151,7 @@ module Querious
         end
       end
 
+      # Unconditionally stores `data` at `key` and returns the new ETag.
       def put(key : String, data : Bytes) : String
         @mutex.write do
           etag = next_etag_locked
@@ -115,6 +160,8 @@ module Querious
         end
       end
 
+      # Removes `key` if present (and if `expected_etag` matches when provided).
+      # Returns `true` if an entry was deleted.
       def delete(key : String, expected_etag : String? = nil) : Bool
         @mutex.write do
           existing = @objects[key]?
@@ -127,6 +174,7 @@ module Querious
         end
       end
 
+      # Returns the number of objects currently stored in memory.
       def size : Int32
         @mutex.read { @objects.size }
       end
@@ -139,6 +187,16 @@ module Querious
 
     # Adapter wrapping user-supplied callbacks (e.g. from `querious-object-store` or
     # an S3/GCS client) as a `LeaseBackend`.
+    #
+    # ```
+    # mem = {} of String => Bytes
+    # backend = Querious::Cluster::CallbackLeaseBackend.from_put_if_absent(
+    #   get: ->(k : String) { mem[k]? },
+    #   put_if_absent: ->(k : String, d : Bytes) { mem.has_key?(k) ? false : (mem[k] = d.dup; true) },
+    #   put: ->(k : String, d : Bytes) { mem[k] = d.dup; nil },
+    # )
+    # manager = Querious::Cluster::CasLeaseManager.new(backend)
+    # ```
     class CallbackLeaseBackend
       include LeaseBackend
 
@@ -149,6 +207,11 @@ module Querious
       @delete_cb : Proc(String, String?, Bool)
       @supports_etag_cas : Bool
 
+      # Creates a `CallbackLeaseBackend` backed by explicit `get`, `put_if_absent`,
+      # optional `put_if_match`, `put`, and `delete` procs.
+      #
+      # When `put_if_match` is omitted, `#supports_etag_cas?` returns `false` and
+      # `CasLeaseManager` falls back to epoch-claim `put_if_absent` coordination.
       def initialize(
         get : Proc(String, LeaseObject?),
         put_if_absent : Proc(String, Bytes, String?),
@@ -192,18 +255,22 @@ module Querious
         )
       end
 
+      # Returns `true` if a `put_if_match` callback was configured.
       def supports_etag_cas? : Bool
         @supports_etag_cas
       end
 
+      # Delegates to the configured `get` callback.
       def get(key : String) : LeaseObject?
         @get_cb.call(key)
       end
 
+      # Delegates to the configured `put_if_absent` callback.
       def put_if_absent(key : String, data : Bytes) : String?
         @put_if_absent_cb.call(key, data)
       end
 
+      # Delegates to the configured `put_if_match` callback, or returns `nil` if unconfigured.
       def put_if_match(key : String, data : Bytes, expected_etag : String) : String?
         if cb = @put_if_match_cb
           cb.call(key, data, expected_etag)
@@ -212,10 +279,12 @@ module Querious
         end
       end
 
+      # Delegates to the configured unconditional `put` callback.
       def put(key : String, data : Bytes) : String
         @put_cb.call(key, data)
       end
 
+      # Delegates to the configured `delete` callback.
       def delete(key : String, expected_etag : String? = nil) : Bool
         @delete_cb.call(key, expected_etag)
       end
@@ -225,10 +294,31 @@ module Querious
     #
     # Supports background heartbeat renewal, graceful release, local monotonic expiry
     # guards, and authoritative `verify_fencing_token` checks against the lease store.
+    #
+    # ```
+    # store = Querious::Cluster::InMemoryLeaseStore.new
+    # manager = Querious::Cluster::CasLeaseManager.new(store)
+    # if lease = manager.acquire("compaction", "node-1", ttl: 10.seconds, auto_renew: true)
+    #   begin
+    #     if lease.valid? && lease.verify_fencing_token
+    #       # perform fenced work with lease.fencing_token
+    #     end
+    #   ensure
+    #     lease.release
+    #   end
+    # end
+    # ```
     class DistributedLease
+      # Logical name of this lease.
       getter lease_name : String
+
+      # Identifier of the node holding this lease.
       getter holder_id : String
+
+      # Strictly monotonic fencing token assigned when this lease was acquired.
       getter fencing_token : UInt64
+
+      # Configured time-to-live duration for each lease acquisition and renewal.
       getter ttl : Time::Span
 
       @manager : LeaseManager
@@ -241,6 +331,7 @@ module Querious
       @stop_channel : Channel(Nil)?
       @done_channel : Channel(Nil)?
 
+      # :nodoc:
       protected def initialize(
         @manager : LeaseManager,
         @lease_name : String,
@@ -357,14 +448,17 @@ module Querious
         end
       end
 
+      # :nodoc:
       protected def etag : String?
         @mutex.synchronize { @etag }
       end
 
+      # :nodoc:
       protected def acquired_at_ms : Int64
         @acquired_at_ms
       end
 
+      # :nodoc:
       protected def update_renewal(new_etag : String?, new_local_expires_mono : Time::Span) : Nil
         @mutex.synchronize do
           @etag = new_etag
@@ -372,6 +466,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       protected def mark_lost : Nil
         @active.set(0)
       end
@@ -379,6 +474,9 @@ module Querious
 
     # Abstract interface for split-brain-safe distributed lease managers.
     abstract class LeaseManager
+      # Attempts to acquire `lease_name` for `holder_id` with the given `ttl`.
+      # When `auto_renew` is `true`, starts background renewal at `renew_interval`
+      # and invokes `on_lost` if renewal fails. Returns `nil` if the lease is held.
       abstract def acquire(
         lease_name : String,
         holder_id : String,
@@ -388,9 +486,17 @@ module Querious
         on_lost : Proc(DistributedLease, Nil)? = nil,
       ) : DistributedLease?
 
+      # Extends an active `lease` in the backing store. Returns `false` if lost or expired.
       abstract def renew(lease : DistributedLease) : Bool
+
+      # Gracefully releases `lease` in the backing store. Returns `true` if released.
       abstract def release(lease : DistributedLease) : Bool
+
+      # Returns the currently active (non-expired) `LeaseRecord` for `lease_name`, or `nil`.
       abstract def current_lease(lease_name : String) : LeaseRecord?
+
+      # Verifies that `token` is the active, non-expired fencing token for `lease_name`
+      # (and optionally held by `holder_id`).
       abstract def verify_fencing_token(lease_name : String, token : UInt64, holder_id : String? = nil) : Bool
     end
 
@@ -418,13 +524,20 @@ module Querious
     # end
     # ```
     class CasLeaseManager < LeaseManager
+      # Backing CAS storage implementation used for atomic lease coordination.
       getter backend : LeaseBackend
+
+      # Key prefix prepended to every lease object key in `backend`.
       getter key_prefix : String
 
       @clock : Proc(Int64)
       @mutex : Sync::RWLock
       @max_seen_tokens : Hash(String, UInt64)
 
+      # Creates a `CasLeaseManager` backed by `backend` under `key_prefix`.
+      #
+      # An optional `clock` returning UTC epoch milliseconds can be injected for
+      # deterministic testing.
       def initialize(
         @backend : LeaseBackend,
         @key_prefix : String = "leases/",

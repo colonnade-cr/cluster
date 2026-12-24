@@ -6,17 +6,33 @@ require "./lease"
 
 module Querious
   module Cluster
+    # Replicated gossip KV key storing a node's advertised query/Flight address (`host:port`).
     KEY_QUERY_ADDR = "querious:query_addr"
-    KEY_DRAINING   = "querious:draining"
-    KEY_ROLE       = "querious:role"
+
+    # Replicated gossip KV key indicating whether a node is gracefully draining (`"true"` / `"false"`).
+    KEY_DRAINING = "querious:draining"
+
+    # Replicated gossip KV key advertising a node's `NodeRole` wire string.
+    KEY_ROLE = "querious:role"
 
     # Workload role advertised by a node in cluster gossip KV state (`KEY_ROLE`).
+    #
+    # ```
+    # role = Querious::Cluster::NodeRole.from_wire_string("ingester")
+    # role.serves?(Querious::Cluster::NodeRole::Ingester) # => true
+    # role.to_wire_string                                 # => "ingester"
+    # ```
     enum NodeRole
+      # Serves all cluster roles (ingestion, querying, and compaction).
       All
+      # Accepts incoming telemetry and data writes.
       Ingester
+      # Executes distributed query splits and aggregations.
       QueryWorker
+      # Runs background table compaction and maintenance.
       Compactor
 
+      # Serializes this role to its canonical gossip KV wire string.
       def to_wire_string : String
         case self
         when All         then "all"
@@ -27,6 +43,8 @@ module Querious
         end
       end
 
+      # Parses a gossip KV wire string into a `NodeRole`, defaulting to `NodeRole::All`
+      # when `raw` is `nil` or unrecognized.
       def self.from_wire_string(raw : String?) : NodeRole
         return All if raw.nil?
         case raw.strip.downcase
@@ -47,12 +65,22 @@ module Querious
 
     # Snapshot of a live peer discovered via cluster gossip.
     struct PeerInfo
+      # Unique cluster identifier of the peer.
       getter node_id : String
+
+      # Advertised query/Flight service address (`host:port`) of the peer.
       getter query_addr : String
+
+      # Advertised SWIM gossip UDP address (`host:port`) of the peer.
       getter gossip_addr : String
+
+      # Replicated key-value metadata published by the peer.
       getter metadata : Hash(String, String)
+
+      # Effective workload role served by the peer.
       getter role : NodeRole
 
+      # Creates a `PeerInfo` snapshot; if `role` is omitted it is parsed from `metadata[KEY_ROLE]?`.
       def initialize(
         @node_id : String,
         @query_addr : String,
@@ -65,29 +93,82 @@ module Querious
     end
 
     # Configuration for joining a Querious gossip cluster.
+    #
+    # ```
+    # config = Querious::Cluster::ClusterConfig.new(
+    #   node_id: "worker-1",
+    #   cluster_id: "prod",
+    #   gossip_listen_addr: "0.0.0.0:7946",
+    #   query_addr: "10.0.1.5:8815",
+    #   role: Querious::Cluster::NodeRole::QueryWorker,
+    #   seeds: Querious::Cluster::SeedSource.static(["10.0.1.2:7946"]),
+    # )
+    # ```
     struct ClusterConfig
+      # Unique identifier of this node within the cluster.
       getter node_id : String
+
+      # Logical cluster name; peers with different cluster IDs ignore each other.
       getter cluster_id : String
+
+      # Local UDP `host:port` to bind for SWIM/Scuttlebutt gossip.
       getter gossip_listen_addr : String
+
+      # Optional externally reachable gossip `host:port` advertised to peers.
       getter gossip_advertise_addr : String?
+
+      # Query/Flight `host:port` published in gossip metadata under `KEY_QUERY_ADDR`.
       getter query_addr : String
+
+      # Pluggable seed discovery source used on join and periodic seed refresh.
       getter seeds : Swim::SeedSource
+
+      # Interval between periodic anti-entropy gossip rounds.
       getter gossip_interval : Time::Span
+
+      # Duration after which an unresponsive peer is declared dead.
       getter dead_node_timeout : Time::Span
+
+      # Initial replicated key-value entries published on join.
       getter initial_kv : Hash(String, String)
+
+      # Workload role advertised by this node.
       getter role : NodeRole
+
+      # Optional shared secret enabling HMAC signing and verification of gossip datagrams.
       getter cluster_secret : String?
+
+      # Optional timeout before a suspected peer transitions to dead.
       getter suspect_timeout : Time::Span?
+
+      # Duration after which dead peers are evicted from membership state.
       getter dead_evict_timeout : Time::Span
+
+      # Maximum allowed age/skew for signed gossip envelopes to prevent replay attacks.
       getter replay_window : Time::Span
+
+      # Maximum UDP datagram payload size in bytes for gossip messages.
       getter max_datagram_bytes : Int32
+
+      # Maximum number of node digest entries included per anti-entropy `Syn` packet.
       getter max_digest_entries : Int32
+
+      # TTL for caching resolved DNS hostnames for peer addresses.
       getter dns_cache_ttl : Time::Span
+
+      # Interval between background re-resolutions of dynamic `SeedSource` instances.
       getter seed_refresh_interval : Time::Span
+
+      # Optional split-brain-safe `LeaseManager` used for compaction ownership and leadership.
       getter lease_manager : LeaseManager?
+
+      # Lease name acquired by compaction leaders when `lease_manager` is configured.
       getter compaction_lease_name : String
+
+      # Lease TTL used when acquiring and renewing the compaction lease.
       getter compaction_lease_ttl : Time::Span
 
+      # Creates a new `ClusterConfig` with sensible defaults for local and production clusters.
       def initialize(
         @node_id : String,
         @cluster_id : String = "querious",
@@ -133,13 +214,28 @@ module Querious
     # membership.shutdown
     # ```
     class ClusterMembership
+      # Unique cluster identifier of the local node.
       getter node_id : String
+
+      # Resolved SWIM gossip UDP address (`host:port`) advertised by the local node.
       getter gossip_addr : String
+
+      # Advertised query/Flight address (`host:port`) of the local node.
       getter query_addr : String
+
+      # Underlying SWIM/Scuttlebutt `GossipNode` driving cluster state replication.
       getter gossip_node : GossipNode
+
+      # Current workload role served by the local node.
       getter role : NodeRole
+
+      # Optional split-brain-safe `LeaseManager` attached to this membership handle.
       getter lease_manager : LeaseManager?
+
+      # Lease name used for compaction ownership coordination.
       getter compaction_lease_name : String
+
+      # TTL applied to the compaction lease.
       getter compaction_lease_ttl : Time::Span
 
       @draining : Atomic(Int32)
@@ -164,6 +260,7 @@ module Querious
       @lease_mutex : Sync::Mutex
       @compaction_lease : DistributedLease?
 
+      # :nodoc:
       protected def initialize(
         @node_id : String,
         @gossip_addr : String,
@@ -305,14 +402,17 @@ module Querious
         end
       end
 
+      # Returns all live non-draining peers capable of serving `NodeRole::Ingester`.
       def ingester_peers : Array(PeerInfo)
         live_peers_with_role(NodeRole::Ingester)
       end
 
+      # Returns all live non-draining peers capable of serving `NodeRole::QueryWorker`.
       def query_worker_peers : Array(PeerInfo)
         live_peers_with_role(NodeRole::QueryWorker)
       end
 
+      # Returns all live non-draining peers capable of serving `NodeRole::Compactor`.
       def compactor_peers : Array(PeerInfo)
         live_peers_with_role(NodeRole::Compactor)
       end
@@ -528,6 +628,7 @@ module Querious
         @gossip_node.leave
       end
 
+      # Returns `true` if this node has entered graceful draining or left the cluster.
       def draining? : Bool
         @draining.get == 1
       end
