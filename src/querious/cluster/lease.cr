@@ -404,6 +404,19 @@ module Querious
     #   tombstone records that preserve the token counter).
     # - **Fencing verification**: `verify_fencing_token` checks both local high-water marks
     #   and the authoritative backing store so partitioned/paused leaders cannot corrupt state.
+    #
+    # ```
+    # store = Querious::Cluster::InMemoryLeaseStore.new
+    # manager = Querious::Cluster::CasLeaseManager.new(store)
+    #
+    # if lease = manager.acquire("compaction", "node-1", ttl: 15.seconds)
+    #   begin
+    #     puts "Acquired lease with fencing token #{lease.fencing_token}"
+    #   ensure
+    #     lease.release
+    #   end
+    # end
+    # ```
     class CasLeaseManager < LeaseManager
       getter backend : LeaseBackend
       getter key_prefix : String

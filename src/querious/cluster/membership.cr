@@ -118,6 +118,20 @@ module Querious
     # topology queries, consistent-hash sharding, replicated node KV metadata, periodic
     # dynamic seed re-resolution, graceful draining/leave, and split-brain-safe
     # lease-backed (or deterministic gossip-fallback) compaction ownership.
+    #
+    # ```
+    # cfg = Querious::Cluster::ClusterConfig.new(
+    #   node_id: "ingester-1",
+    #   gossip_listen_addr: "127.0.0.1:0",
+    #   query_addr: "127.0.0.1:8815",
+    #   role: Querious::Cluster::NodeRole::Ingester,
+    # )
+    # membership = Querious::Cluster::ClusterMembership.join(cfg)
+    # membership.set_key("zone", "us-east-1a")
+    # targets = membership.route_ingesters("tenant-1", "metrics", "cpu", replicas: 2)
+    # membership.leave
+    # membership.shutdown
+    # ```
     class ClusterMembership
       getter node_id : String
       getter gossip_addr : String

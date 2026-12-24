@@ -2,6 +2,7 @@ require "swim"
 
 module Querious
   module Cluster
+    # Error raised for cluster configuration, bind, seed resolution, or lease failures.
     class ClusterError < Querious::Error
     end
 
@@ -26,7 +27,13 @@ module Querious
     end
 
     # Pluggable seed discovery source for bootstrapping cluster membership.
-    # Backed by `Swim::SeedSource` with Querious/Sequins default environment variable names.
+    # Backed by `Swim::SeedSource` (`Qard/swim.cr`) with Querious default
+    # environment variable names (`SEQUINS_SEEDS`, `SEQUINS_K8S_SERVICE`).
+    #
+    # ```
+    # static_seeds = Querious::Cluster::SeedSource.static(["10.0.0.1:7946", "10.0.0.2:7946"])
+    # auto_seeds = Querious::Cluster::SeedSource.from_env
+    # ```
     abstract class SeedSource < Swim::SeedSource
       DEFAULT_SEEDS_ENV       = "SEQUINS_SEEDS"
       DEFAULT_K8S_SERVICE_ENV = "SEQUINS_K8S_SERVICE"

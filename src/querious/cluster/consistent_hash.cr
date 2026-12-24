@@ -28,8 +28,15 @@ module Querious
     # low-churn routing of `(tenant_id, signal, partition_key)` tuples to live
     # cluster nodes (ingesters, query workers, etc.).
     #
-    # Backed by `::ConsistentHash::Ring` (zero-allocation MurmurHash64A,
-    # lock-free immutable ring snapshots, and a 10-bit radix index).
+    # Backed by `::ConsistentHash::Ring` from `algo-cr/consistent-hash`
+    # (zero-allocation MurmurHash64A, lock-free immutable ring snapshots, and a
+    # 10-bit radix index).
+    #
+    # ```
+    # ring = Querious::Cluster::ConsistentHashRing.new(["node-1", "node-2", "node-3"])
+    # primary = ring.route("acme", "traces", "bucket-7")
+    # replicas = ring.route_replicas("acme", "traces", "bucket-7", replicas: 2)
+    # ```
     alias ConsistentHashRing = ::ConsistentHash::Ring
 
     # Computes a deterministic 64-bit MurmurHash64A digest.
