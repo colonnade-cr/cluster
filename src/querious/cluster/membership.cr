@@ -377,6 +377,7 @@ module Querious
       end
 
       # Returns all live non-self peers whose `KEY_DRAINING != "true"`, sorted by `node_id`.
+      # A peer is included once its `KEY_QUERY_ADDR` has been received.
       # Cached per topology epoch for O(1) read-path access without cloning `GossipNode` state.
       def live_peers : Array(PeerInfo)
         epoch = topology_epoch
@@ -658,6 +659,9 @@ module Querious
 
         peer_states.each do |state|
           next if state.kv[KEY_DRAINING]?.try(&.value) == "true"
+          # Gossip can announce a node before its metadata arrives. Until then it
+          # can't be reached, and its role is unknown.
+          next unless query_addr = state.kv[KEY_QUERY_ADDR]?.try(&.value)
 
           metadata = Hash(String, String).new(initial_capacity: state.kv.size)
           state.kv.each do |k, v|
@@ -667,7 +671,7 @@ module Querious
           peer_role = NodeRole.from_wire_string(metadata[KEY_ROLE]?)
           peers << PeerInfo.new(
             node_id: state.node_id.id,
-            query_addr: metadata[KEY_QUERY_ADDR]? || "",
+            query_addr: query_addr,
             gossip_addr: state.node_id.gossip_addr,
             metadata: metadata,
             role: peer_role

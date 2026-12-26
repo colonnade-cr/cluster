@@ -51,6 +51,33 @@ describe "Hardened SWIM Gossip & Dynamic Seed Refresh" do
       bad_version.verify_mac("super-secret-key").should be_false
     end
 
+    it "lists a peer only once its query address has arrived" do
+      membership = Querious::Cluster::ClusterMembership.join(
+        Querious::Cluster::ClusterConfig.new(node_id: "a", cluster_id: "late-metadata", gossip_interval: 20.milliseconds)
+      )
+      # A bare gossip node stands in for a peer whose metadata is still on its way.
+      late = Querious::Cluster::GossipNode.new(
+        node_id: "b",
+        cluster_id: "late-metadata",
+        seeds: [membership.gossip_addr],
+        gossip_interval: 20.milliseconds,
+      )
+      late.start
+      begin
+        late.set_key("probe", "1")
+        wait_until(2.seconds) { membership.peer_key?("b", "probe") == "1" }.should be_true
+        membership.live_peers.should be_empty
+        membership.ingester_peers.should be_empty
+
+        late.set_key(Querious::Cluster::KEY_ROLE, "query_worker")
+        late.set_key(Querious::Cluster::KEY_QUERY_ADDR, "127.0.0.1:4000")
+        wait_until(2.seconds) { membership.live_peers.map(&.query_addr) == ["127.0.0.1:4000"] }.should be_true
+      ensure
+        late.shutdown
+        membership.shutdown
+      end
+    end
+
     it "rejects empty cluster_secret strings" do
       expect_raises(Querious::Cluster::ClusterError) do
         Querious::Cluster::GossipNode.new(node_id: "bad-secret", cluster_secret: "")
