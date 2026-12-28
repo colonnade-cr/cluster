@@ -3,7 +3,7 @@ require "atomic"
 require "sync"
 require "./gossip"
 
-module Querious
+module Colonnade
   module Cluster
     # Serialized lease state persisted in the backing CAS / object store.
     struct LeaseRecord
@@ -67,8 +67,8 @@ module Querious
 
     # Minimal storage backend interface for split-brain-safe CAS leases.
     #
-    # Keeps `querious-cluster` decoupled from specific object-store implementations
-    # (S3, GCS, Azure, `querious-object-store`, etcd, etc.).
+    # Keeps `colonnade-cluster` decoupled from specific object-store implementations
+    # (S3, GCS, Azure, `colonnade-object-store`, etcd, etc.).
     module LeaseBackend
       # Fetches the object and its current ETag for `key`, or `nil` if absent.
       abstract def get(key : String) : LeaseObject?
@@ -101,7 +101,7 @@ module Querious
     # Ideal for testing, embedded single-process clusters, and local development.
     #
     # ```
-    # store = Querious::Cluster::InMemoryLeaseStore.new
+    # store = Colonnade::Cluster::InMemoryLeaseStore.new
     # etag = store.put_if_absent("leases/compaction", "v1".to_slice)
     # store.get("leases/compaction").try(&.etag) # => etag
     # ```
@@ -185,17 +185,17 @@ module Querious
       end
     end
 
-    # Adapter wrapping user-supplied callbacks (e.g. from `querious-object-store` or
+    # Adapter wrapping user-supplied callbacks (e.g. from `colonnade-object-store` or
     # an S3/GCS client) as a `LeaseBackend`.
     #
     # ```
     # mem = {} of String => Bytes
-    # backend = Querious::Cluster::CallbackLeaseBackend.from_put_if_absent(
+    # backend = Colonnade::Cluster::CallbackLeaseBackend.from_put_if_absent(
     #   get: ->(k : String) { mem[k]? },
     #   put_if_absent: ->(k : String, d : Bytes) { mem.has_key?(k) ? false : (mem[k] = d.dup; true) },
     #   put: ->(k : String, d : Bytes) { mem[k] = d.dup; nil },
     # )
-    # manager = Querious::Cluster::CasLeaseManager.new(backend)
+    # manager = Colonnade::Cluster::CasLeaseManager.new(backend)
     # ```
     class CallbackLeaseBackend
       include LeaseBackend
@@ -296,8 +296,8 @@ module Querious
     # guards, and authoritative `verify_fencing_token` checks against the lease store.
     #
     # ```
-    # store = Querious::Cluster::InMemoryLeaseStore.new
-    # manager = Querious::Cluster::CasLeaseManager.new(store)
+    # store = Colonnade::Cluster::InMemoryLeaseStore.new
+    # manager = Colonnade::Cluster::CasLeaseManager.new(store)
     # if lease = manager.acquire("compaction", "node-1", ttl: 10.seconds, auto_renew: true)
     #   begin
     #     if lease.valid? && lease.verify_fencing_token
@@ -512,8 +512,8 @@ module Querious
     #   and the authoritative backing store so partitioned/paused leaders cannot corrupt state.
     #
     # ```
-    # store = Querious::Cluster::InMemoryLeaseStore.new
-    # manager = Querious::Cluster::CasLeaseManager.new(store)
+    # store = Colonnade::Cluster::InMemoryLeaseStore.new
+    # manager = Colonnade::Cluster::CasLeaseManager.new(store)
     #
     # if lease = manager.acquire("compaction", "node-1", ttl: 15.seconds)
     #   begin

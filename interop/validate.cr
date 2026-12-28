@@ -1,8 +1,8 @@
 require "socket"
 require "atomic"
-require "../src/querious-cluster"
+require "../src/colonnade-cluster"
 
-include Querious::Cluster
+include Colonnade::Cluster
 
 # ---------------------------------------------------------------------------
 # Helpers & Assertions
@@ -82,7 +82,7 @@ class ChaosUdpNetwork
   end
 
   def register_real_addr(node_id : String, bound_addr : String) : Nil
-    host, port = Querious::Cluster.resolve_host_port(bound_addr)
+    host, port = Colonnade::Cluster.resolve_host_port(bound_addr)
     ip = Socket::IPAddress.new(host, port)
     canonical = "#{ip.address}:#{ip.port}"
     @mutex.synchronize do
@@ -303,7 +303,7 @@ end
 # Main Chaos & Safety Validation Suite
 # ---------------------------------------------------------------------------
 
-puts "=== querious-cluster Interop Chaos & Safety Validation ==="
+puts "=== colonnade-cluster Interop Chaos & Safety Validation ==="
 
 node_ids = ["node-a", "node-b", "node-c", "node-d", "node-e"]
 cluster_id = "chaos-5node-cluster"
@@ -578,7 +578,7 @@ begin
   end
 
   puts "      Rejoined #{killed_id}; 5/5 converged; fencing token history=#{monitor.observed_tokens.inspect}."
-  puts "=== PASS: querious-cluster (#{monitor.checks_run} safety checks, 0 split-brain, monotonic tokens #{tokens}) ==="
+  puts "=== PASS: colonnade-cluster (#{monitor.checks_run} safety checks, 0 split-brain, monotonic tokens #{tokens}) ==="
 ensure
   nodes.each_value do |m|
     m.shutdown rescue nil
