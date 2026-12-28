@@ -1,9 +1,9 @@
 require "swim"
 
-module Querious
+module Colonnade
   module Cluster
     # Error raised for cluster configuration, bind, seed resolution, or lease failures.
-    class ClusterError < Querious::Error
+    class ClusterError < Colonnade::Error
     end
 
     # Parses a `host:port` or `[ipv6]:port` string without performing DNS lookup.
@@ -27,12 +27,12 @@ module Querious
     end
 
     # Pluggable seed discovery source for bootstrapping cluster membership.
-    # Backed by `Swim::SeedSource` (`Qard/swim.cr`) with Querious default
+    # Backed by `Swim::SeedSource` (`Qard/swim.cr`) with Colonnade default
     # environment variable names (`SEQUINS_SEEDS`, `SEQUINS_K8S_SERVICE`).
     #
     # ```
-    # static_seeds = Querious::Cluster::SeedSource.static(["10.0.0.1:7946", "10.0.0.2:7946"])
-    # auto_seeds = Querious::Cluster::SeedSource.from_env
+    # static_seeds = Colonnade::Cluster::SeedSource.static(["10.0.0.1:7946", "10.0.0.2:7946"])
+    # auto_seeds = Colonnade::Cluster::SeedSource.from_env
     # ```
     abstract class SeedSource < Swim::SeedSource
       # Default environment variable containing comma-separated static seed addresses.

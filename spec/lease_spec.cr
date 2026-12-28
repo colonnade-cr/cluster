@@ -1,9 +1,9 @@
 require "./spec_helper"
 
 describe "Split-Brain-Safe Distributed Lease & Fencing" do
-  describe Querious::Cluster::InMemoryLeaseStore do
+  describe Colonnade::Cluster::InMemoryLeaseStore do
     it "enforces atomic put_if_absent, put_if_match, and conditional delete" do
-      store = Querious::Cluster::InMemoryLeaseStore.new
+      store = Colonnade::Cluster::InMemoryLeaseStore.new
 
       etag1 = store.put_if_absent("k1", "v1".to_slice)
       etag1.should_not be_nil
@@ -28,13 +28,13 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
     end
   end
 
-  describe Querious::Cluster::CasLeaseManager do
+  describe Colonnade::Cluster::CasLeaseManager do
     it "acquires atomically with monotonic fencing tokens, enforces mutual exclusion, and handles stale takeover" do
       now_ms = 1_000_000_i64
       clock = -> { now_ms }
-      store = Querious::Cluster::InMemoryLeaseStore.new
-      mgr_a = Querious::Cluster::CasLeaseManager.new(store, clock: clock)
-      mgr_b = Querious::Cluster::CasLeaseManager.new(store, clock: clock)
+      store = Colonnade::Cluster::InMemoryLeaseStore.new
+      mgr_a = Colonnade::Cluster::CasLeaseManager.new(store, clock: clock)
+      mgr_b = Colonnade::Cluster::CasLeaseManager.new(store, clock: clock)
 
       # Node A acquires lease -> token 1
       lease_a = mgr_a.acquire("compaction", "node-a", ttl: 5.seconds).not_nil!
@@ -90,18 +90,18 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
     it "guarantees single-winner mutual exclusion under concurrent acquisition and takeover races" do
       now_ms = 2_000_000_i64
       clock = -> { now_ms }
-      store = Querious::Cluster::InMemoryLeaseStore.new
+      store = Colonnade::Cluster::InMemoryLeaseStore.new
 
       # Race 10 contenders on initial acquisition
-      ch = Channel(Querious::Cluster::DistributedLease?).new(10)
+      ch = Channel(Colonnade::Cluster::DistributedLease?).new(10)
       10.times do |i|
         spawn do
-          mgr = Querious::Cluster::CasLeaseManager.new(store, clock: clock)
+          mgr = Colonnade::Cluster::CasLeaseManager.new(store, clock: clock)
           ch.send(mgr.acquire("singleton", "node-#{i}", ttl: 2.seconds))
         end
       end
 
-      winners = [] of Querious::Cluster::DistributedLease
+      winners = [] of Colonnade::Cluster::DistributedLease
       10.times do
         if lease = ch.receive
           winners << lease
@@ -114,12 +114,12 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
       now_ms += 3_000_i64
       10.times do |i|
         spawn do
-          mgr = Querious::Cluster::CasLeaseManager.new(store, clock: clock)
+          mgr = Colonnade::Cluster::CasLeaseManager.new(store, clock: clock)
           ch.send(mgr.acquire("singleton", "node-#{i}", ttl: 2.seconds))
         end
       end
 
-      takeover_winners = [] of Querious::Cluster::DistributedLease
+      takeover_winners = [] of Colonnade::Cluster::DistributedLease
       10.times do
         if lease = ch.receive
           takeover_winners << lease
@@ -130,8 +130,8 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
     end
 
     it "runs background heartbeat renewal and invokes on_lost if lease is taken over" do
-      store = Querious::Cluster::InMemoryLeaseStore.new
-      mgr = Querious::Cluster::CasLeaseManager.new(store)
+      store = Colonnade::Cluster::InMemoryLeaseStore.new
+      mgr = Colonnade::Cluster::CasLeaseManager.new(store)
 
       lost_fired = Atomic(Int32).new(0)
       lease = mgr.acquire(
@@ -140,7 +140,7 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
         ttl: 120.milliseconds,
         auto_renew: true,
         renew_interval: 30.milliseconds,
-        on_lost: ->(_l : Querious::Cluster::DistributedLease) { lost_fired.set(1); nil }
+        on_lost: ->(_l : Colonnade::Cluster::DistributedLease) { lost_fired.set(1); nil }
       ).not_nil!
 
       begin
@@ -150,7 +150,7 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
         lease.verify_fencing_token.should be_true
 
         # Simulate external takeover by overwriting the record with token 2
-        forced = Querious::Cluster::LeaseRecord.new(
+        forced = Colonnade::Cluster::LeaseRecord.new(
           lease_name: "bg-renew",
           holder_id: "node-b",
           fencing_token: 2_u64,
@@ -173,7 +173,7 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
       mutex = Mutex.new
       kv = {} of String => Bytes
 
-      backend = Querious::Cluster::CallbackLeaseBackend.from_put_if_absent(
+      backend = Colonnade::Cluster::CallbackLeaseBackend.from_put_if_absent(
         get: ->(key : String) {
           mutex.synchronize { kv[key]?.try(&.dup) }
         },
@@ -199,8 +199,8 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
 
       now_ms = 5_000_000_i64
       clock = -> { now_ms }
-      mgr_a = Querious::Cluster::CasLeaseManager.new(backend, clock: clock)
-      mgr_b = Querious::Cluster::CasLeaseManager.new(backend, clock: clock)
+      mgr_a = Colonnade::Cluster::CasLeaseManager.new(backend, clock: clock)
+      mgr_b = Colonnade::Cluster::CasLeaseManager.new(backend, clock: clock)
 
       lease_a = mgr_a.acquire("s3-compaction", "node-a", ttl: 3.seconds).not_nil!
       lease_a.fencing_token.should eq(1_u64)
@@ -212,15 +212,15 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
 
       # Expire and race 8 contenders -> epoch-claim put_if_absent guarantees single winner with token 2!
       now_ms += 4_000_i64
-      ch = Channel(Querious::Cluster::DistributedLease?).new(8)
+      ch = Channel(Colonnade::Cluster::DistributedLease?).new(8)
       8.times do |i|
         spawn do
-          m = Querious::Cluster::CasLeaseManager.new(backend, clock: clock)
+          m = Colonnade::Cluster::CasLeaseManager.new(backend, clock: clock)
           ch.send(m.acquire("s3-compaction", "contender-#{i}", ttl: 3.seconds))
         end
       end
 
-      winners = [] of Querious::Cluster::DistributedLease
+      winners = [] of Colonnade::Cluster::DistributedLease
       8.times do
         if w = ch.receive
           winners << w
@@ -244,40 +244,40 @@ describe "Split-Brain-Safe Distributed Lease & Fencing" do
 
   describe "ClusterMembership lease-backed is_compaction_owner?" do
     it "uses DistributedLease when configured and fails over cleanly with higher fencing token on drain/leave" do
-      store = Querious::Cluster::InMemoryLeaseStore.new
-      mgr_a = Querious::Cluster::CasLeaseManager.new(store)
-      mgr_b = Querious::Cluster::CasLeaseManager.new(store)
-      mgr_ing = Querious::Cluster::CasLeaseManager.new(store)
+      store = Colonnade::Cluster::InMemoryLeaseStore.new
+      mgr_a = Colonnade::Cluster::CasLeaseManager.new(store)
+      mgr_b = Colonnade::Cluster::CasLeaseManager.new(store)
+      mgr_ing = Colonnade::Cluster::CasLeaseManager.new(store)
 
-      node_a = Querious::Cluster::ClusterMembership.join(
-        Querious::Cluster::ClusterConfig.new(
+      node_a = Colonnade::Cluster::ClusterMembership.join(
+        Colonnade::Cluster::ClusterConfig.new(
           node_id: "comp-a",
           cluster_id: "lease-cluster",
-          role: Querious::Cluster::NodeRole::Compactor,
+          role: Colonnade::Cluster::NodeRole::Compactor,
           gossip_interval: 40.milliseconds,
           lease_manager: mgr_a,
           compaction_lease_ttl: 500.milliseconds
         )
       )
 
-      node_b = Querious::Cluster::ClusterMembership.join(
-        Querious::Cluster::ClusterConfig.new(
+      node_b = Colonnade::Cluster::ClusterMembership.join(
+        Colonnade::Cluster::ClusterConfig.new(
           node_id: "comp-b",
           cluster_id: "lease-cluster",
-          role: Querious::Cluster::NodeRole::Compactor,
-          seeds: Querious::Cluster::SeedSource.static([node_a.gossip_addr]),
+          role: Colonnade::Cluster::NodeRole::Compactor,
+          seeds: Colonnade::Cluster::SeedSource.static([node_a.gossip_addr]),
           gossip_interval: 40.milliseconds,
           lease_manager: mgr_b,
           compaction_lease_ttl: 500.milliseconds
         )
       )
 
-      node_ing = Querious::Cluster::ClusterMembership.join(
-        Querious::Cluster::ClusterConfig.new(
+      node_ing = Colonnade::Cluster::ClusterMembership.join(
+        Colonnade::Cluster::ClusterConfig.new(
           node_id: "ing-a",
           cluster_id: "lease-cluster",
-          role: Querious::Cluster::NodeRole::Ingester,
-          seeds: Querious::Cluster::SeedSource.static([node_a.gossip_addr]),
+          role: Colonnade::Cluster::NodeRole::Ingester,
+          seeds: Colonnade::Cluster::SeedSource.static([node_a.gossip_addr]),
           gossip_interval: 40.milliseconds,
           lease_manager: mgr_ing,
           compaction_lease_ttl: 500.milliseconds
