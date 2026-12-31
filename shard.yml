@@ -1,15 +1,15 @@
-name: colonnade-cluster
+name: queryflow-cluster
 version: 0.1.0
 authors:
   - Stephen Belanger
 description: |
   Pure-Crystal SWIM gossip cluster membership, failure detection, versioned peer KV state,
-  pluggable seed discovery (static, env, Kubernetes DNS), and leaderless ownership election for Colonnade.
+  pluggable seed discovery (static, env, Kubernetes DNS), and leaderless ownership election for QueryFlow.
 crystal: '>= 1.22.0'
 license: MIT
 dependencies:
-  colonnade-common:
-    github: colonnade-cr/common
+  queryflow-common:
+    github: queryflow-cr/common
     branch: main
   swim:
     github: Qard/swim.cr

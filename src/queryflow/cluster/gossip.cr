@@ -1,7 +1,7 @@
 require "swim"
 require "./seed_source"
 
-module Colonnade
+module QueryFlow
   module Cluster
     # Returns monotonic elapsed time since process/module start.
     def self.monotonic_now : Time::Span
@@ -57,11 +57,11 @@ module Colonnade
     # Graceful departure announcement broadcast when a node leaves the cluster.
     alias Leave = Swim::Leave
 
-    # Thin `Colonnade::Cluster` wrapper around `Swim::Node` preserving the default
-    # `"colonnade"` cluster ID and raising `ClusterError` on configuration/bind errors.
+    # Thin `QueryFlow::Cluster` wrapper around `Swim::Node` preserving the default
+    # `"queryflow"` cluster ID and raising `ClusterError` on configuration/bind errors.
     #
     # ```
-    # node = Colonnade::Cluster::GossipNode.new(
+    # node = QueryFlow::Cluster::GossipNode.new(
     #   node_id: "node-1",
     #   cluster_id: "analytics",
     #   listen_addr: "127.0.0.1:0",
@@ -76,7 +76,7 @@ module Colonnade
       # Raises `ClusterError` if configuration validation or UDP socket binding fails.
       def initialize(
         node_id : String,
-        cluster_id : String = "colonnade",
+        cluster_id : String = "queryflow",
         listen_addr : String = "127.0.0.1:0",
         advertise_addr : String? = nil,
         seeds : Array(String) = [] of String,

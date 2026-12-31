@@ -1,35 +1,35 @@
 require "./spec_helper"
 
 describe "NodeRole & ConsistentHashRing Topology" do
-  describe Colonnade::Cluster::NodeRole do
+  describe QueryFlow::Cluster::NodeRole do
     it "round-trips wire strings and enforces role capability matching" do
-      Colonnade::Cluster::NodeRole::All.to_wire_string.should eq("all")
-      Colonnade::Cluster::NodeRole::Ingester.to_wire_string.should eq("ingester")
-      Colonnade::Cluster::NodeRole::QueryWorker.to_wire_string.should eq("query_worker")
-      Colonnade::Cluster::NodeRole::Compactor.to_wire_string.should eq("compactor")
+      QueryFlow::Cluster::NodeRole::All.to_wire_string.should eq("all")
+      QueryFlow::Cluster::NodeRole::Ingester.to_wire_string.should eq("ingester")
+      QueryFlow::Cluster::NodeRole::QueryWorker.to_wire_string.should eq("query_worker")
+      QueryFlow::Cluster::NodeRole::Compactor.to_wire_string.should eq("compactor")
 
-      Colonnade::Cluster::NodeRole.from_wire_string("ingester").should eq(Colonnade::Cluster::NodeRole::Ingester)
-      Colonnade::Cluster::NodeRole.from_wire_string("QUERY_WORKER").should eq(Colonnade::Cluster::NodeRole::QueryWorker)
-      Colonnade::Cluster::NodeRole.from_wire_string("query-worker").should eq(Colonnade::Cluster::NodeRole::QueryWorker)
-      Colonnade::Cluster::NodeRole.from_wire_string("compactor").should eq(Colonnade::Cluster::NodeRole::Compactor)
-      Colonnade::Cluster::NodeRole.from_wire_string(nil).should eq(Colonnade::Cluster::NodeRole::All)
-      Colonnade::Cluster::NodeRole.from_wire_string("unknown").should eq(Colonnade::Cluster::NodeRole::All)
+      QueryFlow::Cluster::NodeRole.from_wire_string("ingester").should eq(QueryFlow::Cluster::NodeRole::Ingester)
+      QueryFlow::Cluster::NodeRole.from_wire_string("QUERY_WORKER").should eq(QueryFlow::Cluster::NodeRole::QueryWorker)
+      QueryFlow::Cluster::NodeRole.from_wire_string("query-worker").should eq(QueryFlow::Cluster::NodeRole::QueryWorker)
+      QueryFlow::Cluster::NodeRole.from_wire_string("compactor").should eq(QueryFlow::Cluster::NodeRole::Compactor)
+      QueryFlow::Cluster::NodeRole.from_wire_string(nil).should eq(QueryFlow::Cluster::NodeRole::All)
+      QueryFlow::Cluster::NodeRole.from_wire_string("unknown").should eq(QueryFlow::Cluster::NodeRole::All)
 
-      Colonnade::Cluster::NodeRole::All.serves?(Colonnade::Cluster::NodeRole::Ingester).should be_true
-      Colonnade::Cluster::NodeRole::All.serves?(Colonnade::Cluster::NodeRole::QueryWorker).should be_true
-      Colonnade::Cluster::NodeRole::All.serves?(Colonnade::Cluster::NodeRole::Compactor).should be_true
-      Colonnade::Cluster::NodeRole::Ingester.serves?(Colonnade::Cluster::NodeRole::Ingester).should be_true
-      Colonnade::Cluster::NodeRole::Ingester.serves?(Colonnade::Cluster::NodeRole::QueryWorker).should be_false
-      Colonnade::Cluster::NodeRole::Ingester.serves?(Colonnade::Cluster::NodeRole::All).should be_false
+      QueryFlow::Cluster::NodeRole::All.serves?(QueryFlow::Cluster::NodeRole::Ingester).should be_true
+      QueryFlow::Cluster::NodeRole::All.serves?(QueryFlow::Cluster::NodeRole::QueryWorker).should be_true
+      QueryFlow::Cluster::NodeRole::All.serves?(QueryFlow::Cluster::NodeRole::Compactor).should be_true
+      QueryFlow::Cluster::NodeRole::Ingester.serves?(QueryFlow::Cluster::NodeRole::Ingester).should be_true
+      QueryFlow::Cluster::NodeRole::Ingester.serves?(QueryFlow::Cluster::NodeRole::QueryWorker).should be_false
+      QueryFlow::Cluster::NodeRole::Ingester.serves?(QueryFlow::Cluster::NodeRole::All).should be_false
     end
   end
 
-  describe Colonnade::Cluster::ConsistentHashRing do
+  describe QueryFlow::Cluster::ConsistentHashRing do
     it "is deterministic regardless of node insertion order" do
-      ring_a = Colonnade::Cluster::ConsistentHashRing.new(["node-1", "node-2", "node-3", "node-4"])
-      ring_b = Colonnade::Cluster::ConsistentHashRing.new(["node-4", "node-2", "node-1", "node-3"])
+      ring_a = QueryFlow::Cluster::ConsistentHashRing.new(["node-1", "node-2", "node-3", "node-4"])
+      ring_b = QueryFlow::Cluster::ConsistentHashRing.new(["node-4", "node-2", "node-1", "node-3"])
 
-      ring_a.ring_size.should eq(4 * Colonnade::Cluster::ConsistentHashRing::DEFAULT_VNODES)
+      ring_a.ring_size.should eq(4 * QueryFlow::Cluster::ConsistentHashRing::DEFAULT_VNODES)
       ring_b.ring_size.should eq(ring_a.ring_size)
 
       200.times do |i|
@@ -41,13 +41,13 @@ describe "NodeRole & ConsistentHashRing Topology" do
     end
 
     it "handles empty rings and returns distinct physical replicas" do
-      empty = Colonnade::Cluster::ConsistentHashRing.new
+      empty = QueryFlow::Cluster::ConsistentHashRing.new
       empty.empty?.should be_true
       empty.node_for("k").should be_nil
       empty.route("t", "logs", "p").should be_nil
       empty.route_replicas("t", "logs", "p", 3).should be_empty
 
-      ring = Colonnade::Cluster::ConsistentHashRing.new(["ing-0", "ing-1", "ing-2"])
+      ring = QueryFlow::Cluster::ConsistentHashRing.new(["ing-0", "ing-1", "ing-2"])
       replicas = ring.route_replicas("acme", "metrics", "cpu.usage", 2)
       replicas.size.should eq(2)
       replicas.uniq.size.should eq(2)
@@ -61,7 +61,7 @@ describe "NodeRole & ConsistentHashRing Topology" do
 
     it "distributes keys uniformly across virtual nodes" do
       nodes = ["ingester-0", "ingester-1", "ingester-2", "ingester-3"]
-      ring = Colonnade::Cluster::ConsistentHashRing.new(nodes, vnodes: 64)
+      ring = QueryFlow::Cluster::ConsistentHashRing.new(nodes, vnodes: 64)
 
       counts = Hash(String, Int32).new(0)
       total = 2_000
@@ -80,7 +80,7 @@ describe "NodeRole & ConsistentHashRing Topology" do
 
     it "minimizes key movement on scale-up and scale-down" do
       base_nodes = ["ingester-0", "ingester-1", "ingester-2", "ingester-3"]
-      ring = Colonnade::Cluster::ConsistentHashRing.new(base_nodes, vnodes: 64)
+      ring = QueryFlow::Cluster::ConsistentHashRing.new(base_nodes, vnodes: 64)
 
       total = 2_000
       before = Array(String).new(total) do |i|
@@ -113,49 +113,49 @@ describe "NodeRole & ConsistentHashRing Topology" do
     end
 
     it "prevents routing key delimiter collisions" do
-      k1 = Colonnade::Cluster::ConsistentHashRing.routing_key("a:b", "c", "d")
-      k2 = Colonnade::Cluster::ConsistentHashRing.routing_key("a", "b:c", "d")
+      k1 = QueryFlow::Cluster::ConsistentHashRing.routing_key("a:b", "c", "d")
+      k2 = QueryFlow::Cluster::ConsistentHashRing.routing_key("a", "b:c", "d")
       k1.should_not eq(k2)
     end
   end
 
   describe "ClusterMembership role discovery and sharding" do
     it "advertises NodeRole via KEY_ROLE and filters peers by role" do
-      node_all = Colonnade::Cluster::ClusterMembership.join(
-        Colonnade::Cluster::ClusterConfig.new(
+      node_all = QueryFlow::Cluster::ClusterMembership.join(
+        QueryFlow::Cluster::ClusterConfig.new(
           node_id: "all-1",
           cluster_id: "test-roles",
-          role: Colonnade::Cluster::NodeRole::All,
+          role: QueryFlow::Cluster::NodeRole::All,
           gossip_interval: 40.milliseconds
         )
       )
 
-      node_ing = Colonnade::Cluster::ClusterMembership.join(
-        Colonnade::Cluster::ClusterConfig.new(
+      node_ing = QueryFlow::Cluster::ClusterMembership.join(
+        QueryFlow::Cluster::ClusterConfig.new(
           node_id: "ing-1",
           cluster_id: "test-roles",
-          role: Colonnade::Cluster::NodeRole::Ingester,
-          seeds: Colonnade::Cluster::SeedSource.static([node_all.gossip_addr]),
+          role: QueryFlow::Cluster::NodeRole::Ingester,
+          seeds: QueryFlow::Cluster::SeedSource.static([node_all.gossip_addr]),
           gossip_interval: 40.milliseconds
         )
       )
 
-      node_qw = Colonnade::Cluster::ClusterMembership.join(
-        Colonnade::Cluster::ClusterConfig.new(
+      node_qw = QueryFlow::Cluster::ClusterMembership.join(
+        QueryFlow::Cluster::ClusterConfig.new(
           node_id: "qw-1",
           cluster_id: "test-roles",
-          role: Colonnade::Cluster::NodeRole::QueryWorker,
-          seeds: Colonnade::Cluster::SeedSource.static([node_all.gossip_addr]),
+          role: QueryFlow::Cluster::NodeRole::QueryWorker,
+          seeds: QueryFlow::Cluster::SeedSource.static([node_all.gossip_addr]),
           gossip_interval: 40.milliseconds
         )
       )
 
-      node_comp = Colonnade::Cluster::ClusterMembership.join(
-        Colonnade::Cluster::ClusterConfig.new(
+      node_comp = QueryFlow::Cluster::ClusterMembership.join(
+        QueryFlow::Cluster::ClusterConfig.new(
           node_id: "comp-1",
           cluster_id: "test-roles",
-          role: Colonnade::Cluster::NodeRole::Compactor,
-          seeds: Colonnade::Cluster::SeedSource.static([node_all.gossip_addr]),
+          role: QueryFlow::Cluster::NodeRole::Compactor,
+          seeds: QueryFlow::Cluster::SeedSource.static([node_all.gossip_addr]),
           gossip_interval: 40.milliseconds
         )
       )
@@ -169,9 +169,9 @@ describe "NodeRole & ConsistentHashRing Topology" do
         end
         converged.should be_true
 
-        node_ing.peer_key?("ing-1", Colonnade::Cluster::KEY_ROLE).should eq("ingester")
-        node_all.peer_key?("qw-1", Colonnade::Cluster::KEY_ROLE).should eq("query_worker")
-        node_all.peer_key?("comp-1", Colonnade::Cluster::KEY_ROLE).should eq("compactor")
+        node_ing.peer_key?("ing-1", QueryFlow::Cluster::KEY_ROLE).should eq("ingester")
+        node_all.peer_key?("qw-1", QueryFlow::Cluster::KEY_ROLE).should eq("query_worker")
+        node_all.peer_key?("comp-1", QueryFlow::Cluster::KEY_ROLE).should eq("compactor")
 
         # From qw-1's perspective:
         # ingester_peers includes all-1 (All) and ing-1 (Ingester)
@@ -181,12 +181,12 @@ describe "NodeRole & ConsistentHashRing Topology" do
         # query_worker_peers (non-self) includes all-1 (All)
         node_qw.query_worker_peers.map(&.node_id).should eq(["all-1"])
         # all_live_node_ids_with_role includes self (qw-1) + all-1
-        node_qw.all_live_node_ids_with_role(Colonnade::Cluster::NodeRole::QueryWorker).should eq(["all-1", "qw-1"])
+        node_qw.all_live_node_ids_with_role(QueryFlow::Cluster::NodeRole::QueryWorker).should eq(["all-1", "qw-1"])
 
         # Deterministic routing across all nodes agrees on the same ingester target!
         50.times do |i|
-          t1 = node_all.route("tenant-x", "traces", "p-#{i}", role: Colonnade::Cluster::NodeRole::Ingester)
-          t2 = node_qw.route("tenant-x", "traces", "p-#{i}", role: Colonnade::Cluster::NodeRole::Ingester)
+          t1 = node_all.route("tenant-x", "traces", "p-#{i}", role: QueryFlow::Cluster::NodeRole::Ingester)
+          t2 = node_qw.route("tenant-x", "traces", "p-#{i}", role: QueryFlow::Cluster::NodeRole::Ingester)
           t1.should eq(t2)
           ["all-1", "ing-1"].should contain(t1)
         end
