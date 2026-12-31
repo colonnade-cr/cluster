@@ -1,5 +1,5 @@
 require "json"
-require "../src/colonnade-cluster"
+require "../src/queryflow-cluster"
 
 module ClusterBench
   struct BenchResult
@@ -96,9 +96,9 @@ module ClusterBench
 
     # 1. ConsistentHashRing: 100k lookups across a 500-node ring
     nodes = Array(String).new(500) { |i| "ingester-#{i}" }
-    ring = Colonnade::Cluster::ConsistentHashRing.new(nodes, vnodes: 64)
+    ring = QueryFlow::Cluster::ConsistentHashRing.new(nodes, vnodes: 64)
     routing_keys = Array(String).new(1024) do |i|
-      Colonnade::Cluster::ConsistentHashRing.routing_key(
+      QueryFlow::Cluster::ConsistentHashRing.routing_key(
         "tenant-#{i % 16}",
         i.even? ? "traces" : "metrics",
         "partition-#{i}"
@@ -116,25 +116,25 @@ module ClusterBench
     end
 
     # 2. SWIM SignedEnvelope: HMAC-SHA256 sign + JSON wire + constant-time verify 10k datagrams
-    secret = "colonnade-cluster-hmac-sha256-benchmark-secret"
-    sender = Colonnade::Cluster::NodeId.new("node-0", 1_i64, "10.0.0.1:7280")
+    secret = "queryflow-cluster-hmac-sha256-benchmark-secret"
+    sender = QueryFlow::Cluster::NodeId.new("node-0", 1_i64, "10.0.0.1:7280")
     digest = {} of String => Int64
     16.times { |i| digest["node-#{i}"] = (1000 + i).to_i64 }
-    syn_payload = Colonnade::Cluster::Syn.new("prod-cluster", sender, digest).to_json
+    syn_payload = QueryFlow::Cluster::Syn.new("prod-cluster", sender, digest).to_json
     nonces = Array(String).new(1024) { |i| sprintf("%032x", i) }
     base_ts = Time.utc.to_unix_ms
 
     results << measure("swim_signed_envelope_10k", 10_000_i64, "msgs/s", warmup: 2, iterations: 8) do
       verified = 0_u64
       10_000.times do |i|
-        env = Colonnade::Cluster::SignedEnvelope.seal(
+        env = QueryFlow::Cluster::SignedEnvelope.seal(
           syn_payload,
           secret,
           timestamp_ms: base_ts + i,
           nonce: nonces[i & 1023],
         )
         wire = env.to_json
-        decoded = Colonnade::Cluster::SignedEnvelope.from_json(wire)
+        decoded = QueryFlow::Cluster::SignedEnvelope.from_json(wire)
         verified &+= 1_u64 if decoded.verify_mac(secret)
       end
       raise "SWIM verification mismatch: #{verified}" unless verified == 10_000_u64
@@ -143,7 +143,7 @@ module ClusterBench
 
     raise "unreachable" if sink == 0_u64
 
-    report = BenchReport.new("colonnade-cluster", results)
+    report = BenchReport.new("queryflow-cluster", results)
     if json_mode
       puts report.to_json
     else

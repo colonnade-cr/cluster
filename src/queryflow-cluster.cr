@@ -1,30 +1,30 @@
-require "colonnade-common"
-require "./colonnade/cluster/seed_source"
-require "./colonnade/cluster/consistent_hash"
-require "./colonnade/cluster/gossip"
-require "./colonnade/cluster/lease"
-require "./colonnade/cluster/membership"
+require "queryflow-common"
+require "./queryflow/cluster/seed_source"
+require "./queryflow/cluster/consistent_hash"
+require "./queryflow/cluster/gossip"
+require "./queryflow/cluster/lease"
+require "./queryflow/cluster/membership"
 
-module Colonnade
+module QueryFlow
   # Pure-Crystal SWIM/Scuttlebutt gossip cluster membership, failure detection,
   # consistent-hash routing, pluggable seed discovery, and split-brain-safe
-  # distributed leases for Colonnade.
+  # distributed leases for QueryFlow.
   #
   # Built on top of `Qard/swim.cr` (`Swim::Node`) and `algo-cr/consistent-hash`
   # (`ConsistentHash::Ring`).
   #
   # ```
-  # require "colonnade-cluster"
+  # require "queryflow-cluster"
   #
-  # config = Colonnade::Cluster::ClusterConfig.new(
+  # config = QueryFlow::Cluster::ClusterConfig.new(
   #   node_id: "node-1",
   #   cluster_id: "analytics",
   #   gossip_listen_addr: "127.0.0.1:0",
   #   query_addr: "127.0.0.1:4319",
-  #   seeds: Colonnade::Cluster::SeedSource.static([] of String),
+  #   seeds: QueryFlow::Cluster::SeedSource.static([] of String),
   # )
   #
-  # membership = Colonnade::Cluster::ClusterMembership.join(config)
+  # membership = QueryFlow::Cluster::ClusterMembership.join(config)
   # begin
   #   owner = membership.route("tenant-a", "logs", "partition-0")
   #   puts "Owner: #{owner}"

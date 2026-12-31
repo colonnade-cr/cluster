@@ -4,22 +4,22 @@ require "./gossip"
 require "./consistent_hash"
 require "./lease"
 
-module Colonnade
+module QueryFlow
   module Cluster
     # Replicated gossip KV key storing a node's advertised query/Flight address (`host:port`).
-    KEY_QUERY_ADDR = "colonnade:query_addr"
+    KEY_QUERY_ADDR = "queryflow:query_addr"
 
     # Replicated gossip KV key indicating whether a node is gracefully draining (`"true"` / `"false"`).
-    KEY_DRAINING = "colonnade:draining"
+    KEY_DRAINING = "queryflow:draining"
 
     # Replicated gossip KV key advertising a node's `NodeRole` wire string.
-    KEY_ROLE = "colonnade:role"
+    KEY_ROLE = "queryflow:role"
 
     # Workload role advertised by a node in cluster gossip KV state (`KEY_ROLE`).
     #
     # ```
-    # role = Colonnade::Cluster::NodeRole.from_wire_string("ingester")
-    # role.serves?(Colonnade::Cluster::NodeRole::Ingester) # => true
+    # role = QueryFlow::Cluster::NodeRole.from_wire_string("ingester")
+    # role.serves?(QueryFlow::Cluster::NodeRole::Ingester) # => true
     # role.to_wire_string                                  # => "ingester"
     # ```
     enum NodeRole
@@ -92,16 +92,16 @@ module Colonnade
       end
     end
 
-    # Configuration for joining a Colonnade gossip cluster.
+    # Configuration for joining a QueryFlow gossip cluster.
     #
     # ```
-    # config = Colonnade::Cluster::ClusterConfig.new(
+    # config = QueryFlow::Cluster::ClusterConfig.new(
     #   node_id: "worker-1",
     #   cluster_id: "prod",
     #   gossip_listen_addr: "0.0.0.0:7946",
     #   query_addr: "10.0.1.5:8815",
-    #   role: Colonnade::Cluster::NodeRole::QueryWorker,
-    #   seeds: Colonnade::Cluster::SeedSource.static(["10.0.1.2:7946"]),
+    #   role: QueryFlow::Cluster::NodeRole::QueryWorker,
+    #   seeds: QueryFlow::Cluster::SeedSource.static(["10.0.1.2:7946"]),
     # )
     # ```
     struct ClusterConfig
@@ -171,7 +171,7 @@ module Colonnade
       # Creates a new `ClusterConfig` with sensible defaults for local and production clusters.
       def initialize(
         @node_id : String,
-        @cluster_id : String = "colonnade",
+        @cluster_id : String = "queryflow",
         @gossip_listen_addr : String = "127.0.0.1:0",
         @gossip_advertise_addr : String? = nil,
         @query_addr : String = "127.0.0.1:4319",
@@ -201,13 +201,13 @@ module Colonnade
     # lease-backed (or deterministic gossip-fallback) compaction ownership.
     #
     # ```
-    # cfg = Colonnade::Cluster::ClusterConfig.new(
+    # cfg = QueryFlow::Cluster::ClusterConfig.new(
     #   node_id: "ingester-1",
     #   gossip_listen_addr: "127.0.0.1:0",
     #   query_addr: "127.0.0.1:8815",
-    #   role: Colonnade::Cluster::NodeRole::Ingester,
+    #   role: QueryFlow::Cluster::NodeRole::Ingester,
     # )
-    # membership = Colonnade::Cluster::ClusterMembership.join(cfg)
+    # membership = QueryFlow::Cluster::ClusterMembership.join(cfg)
     # membership.set_key("zone", "us-east-1a")
     # targets = membership.route_ingesters("tenant-1", "metrics", "cpu", replicas: 2)
     # membership.leave

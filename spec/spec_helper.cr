@@ -1,5 +1,5 @@
 require "spec"
-require "../src/colonnade-cluster"
+require "../src/queryflow-cluster"
 
 def wait_until(timeout : Time::Span = 3.seconds, interval : Time::Span = 10.milliseconds, &block : -> Bool) : Bool
   deadline = Time.instant + timeout

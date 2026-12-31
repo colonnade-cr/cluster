@@ -22,7 +22,7 @@ class ::ConsistentHash::Ring
   end
 end
 
-module Colonnade
+module QueryFlow
   module Cluster
     # Consistent hash ring with virtual nodes (vnodes) for deterministic,
     # low-churn routing of `(tenant_id, signal, partition_key)` tuples to live
@@ -33,7 +33,7 @@ module Colonnade
     # 10-bit radix index).
     #
     # ```
-    # ring = Colonnade::Cluster::ConsistentHashRing.new(["node-1", "node-2", "node-3"])
+    # ring = QueryFlow::Cluster::ConsistentHashRing.new(["node-1", "node-2", "node-3"])
     # primary = ring.route("acme", "traces", "bucket-7")
     # replicas = ring.route_replicas("acme", "traces", "bucket-7", replicas: 2)
     # ```

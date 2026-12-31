@@ -1,8 +1,8 @@
-# colonnade-cluster
+# queryflow-cluster
 
-Pure-Crystal SWIM/Scuttlebutt gossip cluster membership, failure detection, consistent hashing, and distributed leases for Colonnade—playing the role of Rust's `chitchat` (Quickwit) / HashiCorp Memberlist in distributed DataFusion-style clusters.
+Pure-Crystal SWIM/Scuttlebutt gossip cluster membership, failure detection, consistent hashing, and distributed leases for QueryFlow—playing the role of Rust's `chitchat` (Quickwit) / HashiCorp Memberlist in distributed DataFusion-style clusters.
 
-Built on [`Qard/swim.cr`](https://github.com/Qard/swim.cr) (SWIM/Scuttlebutt gossip transport, failure detection, and HMAC-SHA256 packet authentication) and [`algo-cr/consistent-hash`](https://github.com/algo-cr/consistent-hash) (virtual-node MurmurHash64A consistent hash ring), adding Colonnade-specific `SeedSource` discovery, `ClusterMembership` role routing, and split-brain-safe `DistributedLease` coordination.
+Built on [`Qard/swim.cr`](https://github.com/Qard/swim.cr) (SWIM/Scuttlebutt gossip transport, failure detection, and HMAC-SHA256 packet authentication) and [`algo-cr/consistent-hash`](https://github.com/algo-cr/consistent-hash) (virtual-node MurmurHash64A consistent hash ring), adding QueryFlow-specific `SeedSource` discovery, `ClusterMembership` role routing, and split-brain-safe `DistributedLease` coordination.
 
 ## Features
 
@@ -18,8 +18,8 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  colonnade-cluster:
-    github: colonnade-cr/cluster
+  queryflow-cluster:
+    github: queryflow-cr/cluster
     branch: main
 ```
 
@@ -28,18 +28,18 @@ dependencies:
 ## Quick Example
 
 ```crystal
-require "colonnade-cluster"
+require "queryflow-cluster"
 
-config = Colonnade::Cluster::ClusterConfig.new(
+config = QueryFlow::Cluster::ClusterConfig.new(
   node_id: "node-1",
   cluster_id: "analytics",
   gossip_listen_addr: "127.0.0.1:0",
   query_addr: "127.0.0.1:4319",
-  role: Colonnade::Cluster::NodeRole::All,
-  seeds: Colonnade::Cluster::SeedSource.static([] of String),
+  role: QueryFlow::Cluster::NodeRole::All,
+  seeds: QueryFlow::Cluster::SeedSource.static([] of String),
 )
 
-membership = Colonnade::Cluster::ClusterMembership.join(config)
+membership = QueryFlow::Cluster::ClusterMembership.join(config)
 begin
   puts "Joined cluster at #{membership.gossip_addr} (peers: #{membership.live_peers.size})"
   owner = membership.route("tenant-a", "metrics", "shard-0")
